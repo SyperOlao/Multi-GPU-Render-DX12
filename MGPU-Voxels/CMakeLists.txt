@@ -1,0 +1,96 @@
+cmake_minimum_required(VERSION 3.26)
+set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "$<$<CONFIG:Debug,RelWithDebInfo>:Embedded>")
+project(MGPU-Voxels LANGUAGES CXX)
+
+if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+    message(FATAL_ERROR "Select a Visual Studio x64 toolchain in CLion (MSVC and Windows SDK).")
+endif()
+
+get_filename_component(repo "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+add_compile_definitions(UNICODE _UNICODE NOMINMAX)
+
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS packages.config)
+file(STRINGS packages.config packages REGEX "<package id=")
+foreach(package IN LISTS packages)
+    string(REGEX MATCH "id=\"([^\"]+)\" version=\"([^\"]+)\"" match "${package}")
+    set(folder "${repo}/packages/${CMAKE_MATCH_1}.${CMAKE_MATCH_2}")
+    if(NOT IS_DIRECTORY "${folder}")
+        message(FATAL_ERROR "Missing ${folder}. Restore packages.config with NuGet into ${repo}/packages.")
+    endif()
+    set(${CMAKE_MATCH_1} "${folder}")
+endforeach()
+
+set(assimp "${assimp-v143}/build/native")
+set(assimp_name "assimp-vc143-mt$<$<CONFIG:Debug>:d>")
+set(dx_config "$<IF:$<CONFIG:Debug>,Debug,Release>")
+add_library(DirectXDependencies INTERFACE)
+target_include_directories(DirectXDependencies INTERFACE
+    "${assimp}/include"
+    "${WinPixEventRuntime}/Include/WinPixEventRuntime"
+    "${directxmesh_uwp}/include"
+    "${directxtex_uwp}/include"
+    "${directxtk12_uwp}/include"
+)
+target_compile_definitions(DirectXDependencies INTERFACE
+    HAS_DIRECTXMESH HAS_DIRECTXTEX HAS_DIRECTXTK12 USING_WINDOWS_GAMING_INPUT
+)
+target_link_libraries(DirectXDependencies INTERFACE
+    "${assimp}/x64/v143/lib/${assimp_name}.lib"
+    "${WinPixEventRuntime}/bin/x64/WinPixEventRuntime.lib"
+    "${directxmesh_uwp}/native/lib/x64/${dx_config}/DirectXMesh.lib"
+    "${directxtex_uwp}/native/lib/x64/${dx_config}/DirectXTex.lib"
+    "${directxtk12_uwp}/native/lib/x64/${dx_config}/DirectXTK12.lib"
+    d3d12 dxgi dxguid d3dcompiler windowscodecs
+)
+
+# Build only the engine libraries used by this sample.
+foreach(lib IN ITEMS Allocator Utils Graphics Common)
+    # Nested benchmark services are not used by MGPU-Voxels.
+    file(GLOB sources CONFIGURE_DEPENDS "${repo}/${lib}/*.cpp")
+    add_library(${lib} STATIC ${sources})
+    target_include_directories(${lib} PUBLIC "${repo}/${lib}")
+endforeach()
+target_compile_features(Graphics PRIVATE cxx_std_20)
+target_compile_options(Graphics PRIVATE /permissive /fp:fast)
+target_link_libraries(Utils PUBLIC DirectXDependencies)
+target_link_libraries(Graphics PUBLIC Allocator Utils)
+target_link_libraries(Common PUBLIC Graphics)
+
+add_executable(MGPU-Voxels WIN32
+    Source.cpp SampleApp.cpp SampleApp.h FrameResource.cpp FrameResource.h
+)
+target_compile_options(MGPU-Voxels PRIVATE /fp:fast)
+target_link_libraries(MGPU-Voxels PRIVATE Common)
+set_target_properties(MGPU-Voxels PROPERTIES
+    VS_DEBUGGER_WORKING_DIRECTORY "$<TARGET_FILE_DIR:MGPU-Voxels>"
+)
+
+
+set(runtime "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>")
+set_target_properties(MGPU-Voxels PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${runtime}")
+set(data "${repo}/Data/Common")
+if(IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/Data")
+    list(APPEND data "${CMAKE_CURRENT_SOURCE_DIR}/Data")
+endif()
+
+file(GLOB_RECURSE data_files CONFIGURE_DEPENDS
+    "${repo}/Data/Common/*" "${CMAKE_CURRENT_SOURCE_DIR}/Data/*")
+add_custom_command(
+    OUTPUT "${runtime}/Data/.copied"
+    COMMAND "${CMAKE_COMMAND}" -E copy_directory_if_different ${data} "${runtime}/Data"
+    COMMAND "${CMAKE_COMMAND}" -E touch "${runtime}/Data/.copied"
+    DEPENDS ${data_files} "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt"
+    VERBATIM
+)
+add_custom_target(VoxelResources
+    DEPENDS "${runtime}/Data/.copied"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "${assimp}/x64/v143/bin/${assimp_name}.dll"
+        "${WinPixEventRuntime}/bin/x64/WinPixEventRuntime.dll" "${runtime}"
+    COMMAND "${CMAKE_COMMAND}" -E copy_directory_if_different
+        "${repo}/Shaders/Common" "${CMAKE_CURRENT_SOURCE_DIR}/Shaders" "${runtime}/Shaders"
+    VERBATIM
+)
+add_dependencies(MGPU-Voxels VoxelResources)

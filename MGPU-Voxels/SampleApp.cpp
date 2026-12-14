@@ -13,7 +13,6 @@
 #include "GDescriptor.h"
 #include "GResourceStateTracker.h"
 #include "ModelRenderer.h"
-#include "ObjectMover.h"
 #include "Renderer.h"
 #include "Rotater.h"
 #include "SkyBox.h"
@@ -23,41 +22,34 @@
 
 using namespace DirectX::SimpleMath;
 
-namespace Common
-{
+namespace Common {
     SampleApp::SampleApp(const HINSTANCE hInstance)
-        : D3DApp(hInstance), loader(AssetsLoader(GDeviceFactory::GetDevice()))
-    {
+        : D3DApp(hInstance), loader(AssetsLoader(GDeviceFactory::GetDevice())) {
         mSceneBounds.Center = Vector3(0.0f, 0.0f, 0.0f);
         mSceneBounds.Radius = 175;
 
-        for (int i = 0; i < static_cast<uint8_t>(RenderMode::Count); ++i)
-        {
-            typedGameObjects.push_back(std::vector<GameObject*>());
+        for (int i = 0; i < static_cast<uint8_t>(RenderMode::Count); ++i) {
+            typedGameObjects.push_back(std::vector<GameObject *>());
         }
     }
 
-    SampleApp::~SampleApp()
-    {
+    SampleApp::~SampleApp() {
         Flush();
     }
 
-    void SampleApp::GeneratedMipMap()
-    {
-        std::vector<GTexture*> generatedMipTextures;
+    void SampleApp::GeneratedMipMap() {
+        std::vector<GTexture *> generatedMipTextures;
 
         auto textures = loader.GetTextures();
 
-        for (auto&& texture : textures)
-        {
+        for (auto &&texture: textures) {
             texture->ClearTrack();
 
             /*������ �� ��� ����� ������������ ��� UAV*/
             if (texture->GetD3D12Resource()->GetDesc().Flags != D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
                 continue;
 
-            if (!texture->HasMipMap)
-            {
+            if (!texture->HasMipMap) {
                 generatedMipTextures.push_back(texture.get());
             }
         }
@@ -66,8 +58,7 @@ namespace Common
         auto graphicQueue = GDeviceFactory::GetDevice()->GetCommandQueue(GQueueType::Graphics);
         auto graphicList = graphicQueue->GetCommandList();
 
-        for (auto&& texture : generatedMipTextures)
-        {
+        for (auto &&texture: generatedMipTextures) {
             graphicList->TransitionBarrier(texture->GetD3D12Resource(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
         graphicQueue->WaitForFenceValue(graphicQueue->ExecuteCommandList(graphicList));
@@ -80,21 +71,18 @@ namespace Common
 
 
         graphicList = graphicQueue->GetCommandList();
-        for (auto&& texture : generatedMipTextures)
-        {
+        for (auto &&texture: generatedMipTextures) {
             graphicList->TransitionBarrier(texture->GetD3D12Resource(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         }
         graphicQueue->WaitForFenceValue(graphicQueue->ExecuteCommandList(graphicList));
 
 
-        for (auto&& pair : textures)
-        {
+        for (auto &&pair: textures) {
             pair->ClearTrack();
         }
     }
 
-    bool SampleApp::Initialize()
-    {
+    bool SampleApp::Initialize() {
         if (!D3DApp::Initialize())
             return false;
 
@@ -151,26 +139,20 @@ namespace Common
         return true;
     }
 
-    LRESULT SampleApp::MsgProc(const HWND hwnd, const UINT msg, const WPARAM wParam, const LPARAM lParam)
-    {
-        switch (msg)
-        {
-        case WM_INPUT:
-            {
+    LRESULT SampleApp::MsgProc(const HWND hwnd, const UINT msg, const WPARAM wParam, const LPARAM lParam) {
+        switch (msg) {
+            case WM_INPUT: {
                 UINT dataSize;
                 GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam), RID_INPUT, nullptr, &dataSize,
                                 sizeof(RAWINPUTHEADER));
                 //Need to populate data size first
 
-                if (dataSize > 0)
-                {
+                if (dataSize > 0) {
                     auto rawdata = std::make_unique<BYTE[]>(dataSize);
                     if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam), RID_INPUT, rawdata.get(), &dataSize,
-                                        sizeof(RAWINPUTHEADER)) == dataSize)
-                    {
-                        auto raw = reinterpret_cast<RAWINPUT*>(rawdata.get());
-                        if (raw->header.dwType == RIM_TYPEMOUSE)
-                        {
+                                        sizeof(RAWINPUTHEADER)) == dataSize) {
+                        auto raw = reinterpret_cast<RAWINPUT *>(rawdata.get());
+                        if (raw->header.dwType == RIM_TYPEMOUSE) {
                             mouse.OnMouseMoveRaw(raw->data.mouse.lLastX, raw->data.mouse.lLastY);
                         }
                     }
@@ -178,73 +160,60 @@ namespace Common
 
                 return DefWindowProc(hwnd, msg, wParam, lParam);
             }
-        //Mouse Messages
-        case WM_MOUSEMOVE:
-            {
+            //Mouse Messages
+            case WM_MOUSEMOVE: {
                 int x = LOWORD(lParam);
                 int y = HIWORD(lParam);
                 mouse.OnMouseMove(x, y);
                 return 0;
             }
-        case WM_LBUTTONDOWN:
-            {
+            case WM_LBUTTONDOWN: {
                 int x = LOWORD(lParam);
                 int y = HIWORD(lParam);
                 mouse.OnLeftPressed(x, y);
                 return 0;
             }
-        case WM_RBUTTONDOWN:
-            {
+            case WM_RBUTTONDOWN: {
                 int x = LOWORD(lParam);
                 int y = HIWORD(lParam);
                 mouse.OnRightPressed(x, y);
                 return 0;
             }
-        case WM_MBUTTONDOWN:
-            {
+            case WM_MBUTTONDOWN: {
                 int x = LOWORD(lParam);
                 int y = HIWORD(lParam);
                 mouse.OnMiddlePressed(x, y);
                 return 0;
             }
-        case WM_LBUTTONUP:
-            {
+            case WM_LBUTTONUP: {
                 int x = LOWORD(lParam);
                 int y = HIWORD(lParam);
                 mouse.OnLeftReleased(x, y);
                 return 0;
             }
-        case WM_RBUTTONUP:
-            {
+            case WM_RBUTTONUP: {
                 int x = LOWORD(lParam);
                 int y = HIWORD(lParam);
                 mouse.OnRightReleased(x, y);
                 return 0;
             }
-        case WM_MBUTTONUP:
-            {
+            case WM_MBUTTONUP: {
                 int x = LOWORD(lParam);
                 int y = HIWORD(lParam);
                 mouse.OnMiddleReleased(x, y);
                 return 0;
             }
-        case WM_MOUSEWHEEL:
-            {
+            case WM_MOUSEWHEEL: {
                 int x = LOWORD(lParam);
                 int y = HIWORD(lParam);
-                if (GET_WHEEL_DELTA_WPARAM(wParam) > 0)
-                {
+                if (GET_WHEEL_DELTA_WPARAM(wParam) > 0) {
                     mouse.OnWheelUp(x, y);
-                }
-                else if (GET_WHEEL_DELTA_WPARAM(wParam) < 0)
-                {
+                } else if (GET_WHEEL_DELTA_WPARAM(wParam) < 0) {
                     mouse.OnWheelDown(x, y);
                 }
                 return 0;
             }
-        case WM_KEYUP:
-
-            {
+            case WM_KEYUP: {
                 /*if ((int)wParam == VK_F2)
                     Set4xMsaaState(!isM4xMsaa);*/
                 unsigned char keycode = static_cast<unsigned char>(wParam);
@@ -253,42 +222,31 @@ namespace Common
 
                 return 0;
             }
-        case WM_KEYDOWN:
-            {
+            case WM_KEYDOWN: {
                 {
                     unsigned char keycode = static_cast<unsigned char>(wParam);
-                    if (keyboard.IsKeysAutoRepeat())
-                    {
+                    if (keyboard.IsKeysAutoRepeat()) {
                         keyboard.OnKeyPressed(keycode);
-                    }
-                    else
-                    {
+                    } else {
                         const bool wasPressed = lParam & 0x40000000;
-                        if (!wasPressed)
-                        {
+                        if (!wasPressed) {
                             keyboard.OnKeyPressed(keycode);
                         }
                     }
 
-                    if (keycode == (VK_F2) && keyboard.KeyIsPressed(VK_F2))
-                    {
+                    if (keycode == (VK_F2) && keyboard.KeyIsPressed(VK_F2)) {
                         pathMapShow = (pathMapShow + 1) % maxPathMap;
                     }
                 }
             }
 
-        case WM_CHAR:
-            {
+            case WM_CHAR: {
                 unsigned char ch = static_cast<unsigned char>(wParam);
-                if (keyboard.IsCharsAutoRepeat())
-                {
+                if (keyboard.IsCharsAutoRepeat()) {
                     keyboard.OnChar(ch);
-                }
-                else
-                {
+                } else {
                     const bool wasPressed = lParam & 0x40000000;
-                    if (!wasPressed)
-                    {
+                    if (!wasPressed) {
                         keyboard.OnChar(ch);
                     }
                 }
@@ -299,8 +257,7 @@ namespace Common
         return D3DApp::MsgProc(hwnd, msg, wParam, lParam);
     }
 
-    void SampleApp::OnResize()
-    {
+    void SampleApp::OnResize() {
         D3DApp::OnResize();
 
         viewport.Height = static_cast<float>(MainWindow->GetClientHeight());
@@ -311,8 +268,7 @@ namespace Common
         viewport.TopLeftY = 0;
         rect = {0, 0, MainWindow->GetClientWidth(), MainWindow->GetClientHeight()};
 
-        if (renderTargetMemory.IsNull())
-        {
+        if (renderTargetMemory.IsNull()) {
             renderTargetMemory = GDeviceFactory::GetDevice()->AllocateDescriptors(
                 D3D12_DESCRIPTOR_HEAP_TYPE_RTV, globalCountFrameResources);
         }
@@ -321,30 +277,25 @@ namespace Common
         rtvDesc.Format = GetSRGBFormat(backBufferFormat);
         rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
 
-        for (int i = 0; i < globalCountFrameResources; ++i)
-        {
+        for (int i = 0; i < globalCountFrameResources; ++i) {
             MainWindow->GetBackBuffer(i).CreateRenderTargetView(&rtvDesc, &renderTargetMemory, i);
         }
 
-        if (camera != nullptr)
-        {
+        if (camera != nullptr) {
             camera->SetAspectRatio(AspectRatio());
         }
 
-        if (ssao != nullptr)
-        {
+        if (ssao != nullptr) {
             ssao->OnResize(MainWindow->GetClientWidth(), MainWindow->GetClientHeight());
             ssao->RebuildDescriptors();
         }
 
-        if (ssaa != nullptr)
-        {
+        if (ssaa != nullptr) {
             ssaa->OnResize(MainWindow->GetClientWidth(), MainWindow->GetClientHeight());
         }
     }
 
-    void SampleApp::Update(const GameTimer& gt)
-    {
+    void SampleApp::Update(const GameTimer &gt) {
         auto commandQueue = GDeviceFactory::GetDevice()->GetCommandQueue(GQueueType::Graphics);
 
         // Cycle through the circular frame resource array.
@@ -353,16 +304,14 @@ namespace Common
 
         // Has the GPU finished processing the commands of the current frame resource?
         // If not, wait until the GPU has completed commands up to this fence point.
-        if (currentFrameResource->FenceValue != 0 && !commandQueue->IsFinish(currentFrameResource->FenceValue))
-        {
+        if (currentFrameResource->FenceValue != 0 && !commandQueue->IsFinish(currentFrameResource->FenceValue)) {
             commandQueue->WaitForFenceValue(currentFrameResource->FenceValue);
         }
 
         mLightRotationAngle += 0.1f * gt.DeltaTime();
 
         Matrix R = Matrix::CreateRotationY(mLightRotationAngle);
-        for (int i = 0; i < 3; ++i)
-        {
+        for (int i = 0; i < 3; ++i) {
             auto lightDir = mBaseLightDirections[i];
             lightDir = Vector3::TransformNormal(lightDir, R);
             mRotatedLightDirections[i] = lightDir;
@@ -377,8 +326,7 @@ namespace Common
         UpdateSsaoCB(gt);
     }
 
-    void SampleApp::DrawSSAAMap(const std::shared_ptr<GCommandList>& cmdList)
-    {
+    void SampleApp::DrawSSAAMap(const std::shared_ptr<GCommandList> &cmdList) {
         cmdList->SetViewports(&ssaa->GetViewPort(), 1);
         cmdList->SetScissorRects(&ssaa->GetRect(), 1);
 
@@ -404,7 +352,8 @@ namespace Common
 
         //Main Path Data
         cmdList->
-            SetRootConstantBufferView(StandardShaderSlot::CameraData, *currentFrameResource->PassConstantUploadBuffer);
+                SetRootConstantBufferView(StandardShaderSlot::CameraData,
+                                          *currentFrameResource->PassConstantUploadBuffer);
 
         cmdList->SetRootDescriptorTable(StandardShaderSlot::ShadowMap, shadowMap->GetSrv());
         cmdList->SetRootDescriptorTable(StandardShaderSlot::AmbientMap, ssao->AmbientMapSrv(), 0);
@@ -426,17 +375,14 @@ namespace Common
         cmdList->SetPipelineState(*psos[RenderMode::Transparent]);
         DrawGameObjects(cmdList, typedGameObjects[static_cast<int>(RenderMode::Transparent)]);
 
-        switch (pathMapShow)
-        {
-        case 1:
-            {
+        switch (pathMapShow) {
+            case 1: {
                 cmdList->SetRootDescriptorTable(StandardShaderSlot::AmbientMap, shadowMap->GetSrv());
                 cmdList->SetPipelineState(*psos[RenderMode::Debug]);
                 DrawGameObjects(cmdList, typedGameObjects[static_cast<int>(RenderMode::Debug)]);
                 break;
             }
-        case 2:
-            {
+            case 2: {
                 cmdList->SetRootDescriptorTable(StandardShaderSlot::AmbientMap, ssao->AmbientMapSrv(), 0);
                 cmdList->SetPipelineState(*psos[RenderMode::Debug]);
                 DrawGameObjects(cmdList, typedGameObjects[static_cast<int>(RenderMode::Debug)]);
@@ -449,8 +395,7 @@ namespace Common
         cmdList->FlushResourceBarriers();
     }
 
-    void SampleApp::DrawToWindowBackBuffer(const std::shared_ptr<GCommandList>& cmdList)
-    {
+    void SampleApp::DrawToWindowBackBuffer(const std::shared_ptr<GCommandList> &cmdList) {
         cmdList->SetViewports(&viewport, 1);
         cmdList->SetScissorRects(&rect, 1);
 
@@ -470,8 +415,7 @@ namespace Common
         cmdList->FlushResourceBarriers();
     }
 
-    void SampleApp::Draw(const GameTimer& gt)
-    {
+    void SampleApp::Draw(const GameTimer &gt) {
         if (isResizing) return;
 
         GDeviceFactory::GetDevice()->Flush();
@@ -513,30 +457,25 @@ namespace Common
         backBufferIndex = MainWindow->Present();
     }
 
-    void SampleApp::UpdateGameObjects(const GameTimer& gt)
-    {
+    void SampleApp::UpdateGameObjects(const GameTimer &gt) {
         const float dt = gt.DeltaTime();
 
-        for (auto& e : gameObjects)
-        {
+        for (auto &e: gameObjects) {
             e->Update();
         }
     }
 
-    void SampleApp::UpdateMaterial(const GameTimer& gt)
-    {
+    void SampleApp::UpdateMaterial(const GameTimer &gt) {
         auto currentMaterialBuffer = currentFrameResource->MaterialBuffer.get();
 
-        for (auto&& material : loader.GetMaterials())
-        {
+        for (auto &&material: loader.GetMaterials()) {
             material->Update();
             auto constantData = material->GetMaterialConstantData();
             currentMaterialBuffer->CopyData(material->GetIndex(), constantData);
         }
     }
 
-    void SampleApp::UpdateShadowTransform(const GameTimer& gt)
-    {
+    void SampleApp::UpdateShadowTransform(const GameTimer &gt) {
         // Only the first "main" light casts a shadow.
         Vector3 lightDir = mRotatedLightDirections[0];
         Vector3 lightPos = -2.0f * mSceneBounds.Radius * lightDir;
@@ -576,8 +515,7 @@ namespace Common
         mShadowTransform = S;
     }
 
-    void SampleApp::UpdateShadowPassCB(const GameTimer& gt)
-    {
+    void SampleApp::UpdateShadowPassCB(const GameTimer &gt) {
         auto view = mLightView;
         auto proj = mLightProj;
 
@@ -605,8 +543,7 @@ namespace Common
         currPassCB->CopyData(1, mShadowPassCB);
     }
 
-    void SampleApp::UpdateMainPassCB(const GameTimer& gt)
-    {
+    void SampleApp::UpdateMainPassCB(const GameTimer &gt) {
         auto view = camera->GetViewMatrix();
         auto proj = camera->GetProjectionMatrix();
 
@@ -643,14 +580,10 @@ namespace Common
         mainPassCB.DeltaTime = gt.DeltaTime();
         mainPassCB.AmbientLight = Vector4{0.25f, 0.25f, 0.35f, 1.0f};
 
-        for (int i = 0; i < MaxLights; ++i)
-        {
-            if (i < lights.size())
-            {
+        for (int i = 0; i < MaxLights; ++i) {
+            if (i < lights.size()) {
                 mainPassCB.Lights[i] = lights[i]->GetData();
-            }
-            else
-            {
+            } else {
                 break;
             }
         }
@@ -667,8 +600,7 @@ namespace Common
         currentPassCB->CopyData(0, mainPassCB);
     }
 
-    void SampleApp::UpdateSsaoCB(const GameTimer& gt)
-    {
+    void SampleApp::UpdateSsaoCB(const GameTimer &gt) {
         SsaoConstants ssaoCB;
 
         auto P = camera->GetProjectionMatrix();
@@ -703,128 +635,29 @@ namespace Common
         currSsaoCB->CopyData(0, ssaoCB);
     }
 
-    void SampleApp::LoadStudyTexture(const std::shared_ptr<GCommandList>& cmdList)
-    {
-        auto bricksTex = GTexture::LoadTextureFromFile(L"Data\\Textures\\bricks2.dds", cmdList);
-        bricksTex->SetName(L"bricksTex");
-        loader.AddTexture(bricksTex);
-
-        auto stoneTex = GTexture::LoadTextureFromFile(L"Data\\Textures\\stone.dds", cmdList);
-        stoneTex->SetName(L"stoneTex");
-        loader.AddTexture(stoneTex);
-
-        auto tileTex = GTexture::LoadTextureFromFile(L"Data\\Textures\\tile.dds", cmdList);
-        tileTex->SetName(L"tileTex");
-        loader.AddTexture(tileTex);
-
-        auto fenceTex = GTexture::LoadTextureFromFile(L"Data\\Textures\\WireFence.dds", cmdList);
-        fenceTex->SetName(L"fenceTex");
-        loader.AddTexture(fenceTex);
-
-        auto waterTex = GTexture::LoadTextureFromFile(L"Data\\Textures\\water1.dds", cmdList);
-        waterTex->SetName(L"waterTex");
-        loader.AddTexture(waterTex);
+    void SampleApp::LoadStudyTexture(const std::shared_ptr<GCommandList> &cmdList) {
 
         auto skyTex = GTexture::LoadTextureFromFile(L"Data\\Textures\\skymap.dds", cmdList);
         skyTex->SetName(L"skyTex");
         loader.AddTexture(skyTex);
 
-        auto grassTex = GTexture::LoadTextureFromFile(L"Data\\Textures\\grass.dds", cmdList);
-        grassTex->SetName(L"grassTex");
-        loader.AddTexture(grassTex);
-
-        auto treeArrayTex = GTexture::LoadTextureFromFile(L"Data\\Textures\\treeArray2.dds", cmdList);
-        treeArrayTex->SetName(L"treeArrayTex");
-        loader.AddTexture(treeArrayTex);
-
         auto seamless = GTexture::LoadTextureFromFile(L"Data\\Textures\\seamless_grass.jpg", cmdList);
         seamless->SetName(L"seamless");
         loader.AddTexture(seamless);
 
+        auto normal = GTexture::LoadTextureFromFile(L"Data\\Textures\\default_nmap.dds", cmdList, TextureUsage::Normalmap);
+        normal->SetName(L"defaultNormalMap");
+        loader.AddTexture(normal);
 
-        std::vector<std::wstring> texNormalNames =
-        {
-            L"bricksNormalMap",
-            L"tileNormalMap",
-            L"defaultNormalMap"
-        };
-
-        std::vector<std::wstring> texNormalFilenames =
-        {
-            L"Data\\Textures\\bricks2_nmap.dds",
-            L"Data\\Textures\\tile_nmap.dds",
-            L"Data\\Textures\\default_nmap.dds"
-        };
-
-        for (int i = 0; i < texNormalNames.size(); ++i)
-        {
-            auto texture = GTexture::LoadTextureFromFile(texNormalFilenames[i], cmdList, TextureUsage::Normalmap);
-            texture->SetName(texNormalNames[i]);
-            loader.AddTexture(texture);
-        }
     }
 
-    void SampleApp::SetDefaultMaterialForModel(ModelRenderer* renderer)
-    {
+    void SampleApp::SetDefaultMaterialForModel(ModelRenderer *renderer) {
     }
 
-    void SampleApp::LoadModels()
-    {
-        auto queue = GDeviceFactory::GetDevice()->GetCommandQueue(GQueueType::Compute);
-        auto cmd = queue->GetCommandList();
-
-        auto nano = loader.CreateModelFromFile(cmd, "Data\\Objects\\Nanosuit\\Nanosuit.obj");
-
-
-        models[L"nano"] = std::move(nano);
-
-
-        auto doom = loader.CreateModelFromFile(cmd, "Data\\Objects\\DoomSlayer\\doommarine.obj");
-        models[L"doom"] = std::move(doom);
-
-        auto atlas = loader.CreateModelFromFile(cmd, "Data\\Objects\\Atlas\\Atlas.obj");
-        models[L"atlas"] = std::move(atlas);
-
-        auto pbody = loader.CreateModelFromFile(cmd, "Data\\Objects\\P-Body\\P-Body.obj");
-        models[L"pbody"] = std::move(pbody);
-
-        auto golem = loader.CreateModelFromFile(cmd, "Data\\Objects\\StoneGolem\\Stone.obj");
-        models[L"golem"] = std::move(golem);
-
-        auto griffon = loader.CreateModelFromFile(cmd, "Data\\Objects\\Griffon\\Griffon.FBX");
-        griffon->scaleMatrix = Matrix::CreateScale(0.1);
-        models[L"griffon"] = std::move(griffon);
-
-        auto griffonOld = loader.CreateModelFromFile(cmd, "Data\\Objects\\GriffonOld\\Griffon.FBX");
-        griffonOld->scaleMatrix = Matrix::CreateScale(0.1);
-        models[L"griffonOld"] = std::move(griffonOld);
-
-        auto mountDragon = loader.CreateModelFromFile(cmd, "Data\\Objects\\MOUNTAIN_DRAGON\\MOUNTAIN_DRAGON.FBX");
-        mountDragon->scaleMatrix = Matrix::CreateScale(0.1);
-        models[L"mountDragon"] = std::move(mountDragon);
-
-        auto desertDragon = loader.CreateModelFromFile(cmd, "Data\\Objects\\DesertDragon\\DesertDragon.FBX");
-        desertDragon->scaleMatrix = Matrix::CreateScale(0.1);
-        models[L"desertDragon"] = std::move(desertDragon);
-
-        auto stair = loader.CreateModelFromFile(cmd, "Data\\Objects\\Temple\\SM_AsianCastle_A.FBX");
-        models[L"stair"] = std::move(stair);
-
-        auto columns = loader.CreateModelFromFile(cmd, "Data\\Objects\\Temple\\SM_AsianCastle_E.FBX");
-        models[L"columns"] = std::move(columns);
-
-        auto fountain = loader.CreateModelFromFile(cmd, "Data\\Objects\\Temple\\SM_Fountain.FBX");
-        models[L"fountain"] = std::move(fountain);
-
-        auto platform = loader.CreateModelFromFile(cmd, "Data\\Objects\\Temple\\SM_PlatformSquare.FBX");
-        models[L"platform"] = std::move(platform);
-
-        queue->WaitForFenceValue(queue->ExecuteCommandList(cmd));
-        queue->Flush();
+    void SampleApp::LoadModels() {
     }
 
-    void SampleApp::LoadTextures(std::shared_ptr<GCommandList> cmdList)
-    {
+    void SampleApp::LoadTextures(std::shared_ptr<GCommandList> cmdList) {
         auto queue = GDeviceFactory::GetDevice()->GetCommandQueue(GQueueType::Compute);
 
         auto graphicCmdList = queue->GetCommandList();
@@ -832,8 +665,7 @@ namespace Common
         queue->WaitForFenceValue(queue->ExecuteCommandList(graphicCmdList));
     }
 
-    void SampleApp::BuildRootSignature()
-    {
+    void SampleApp::BuildRootSignature() {
         rootSignature = std::make_unique<GRootSignature>();
 
         CD3DX12_DESCRIPTOR_RANGE texParam[4];
@@ -855,8 +687,7 @@ namespace Common
         rootSignature->Initialize(GDeviceFactory::GetDevice());
     }
 
-    void SampleApp::BuildSsaoRootSignature()
-    {
+    void SampleApp::BuildSsaoRootSignature() {
         ssaoRootSignature = std::make_unique<GRootSignature>();
 
         CD3DX12_DESCRIPTOR_RANGE texTable0;
@@ -907,25 +738,23 @@ namespace Common
             pointClamp, linearClamp, depthMapSam, linearWrap
         };
 
-        for (auto&& sampler : staticSamplers)
-        {
+        for (auto &&sampler: staticSamplers) {
             ssaoRootSignature->AddStaticSampler(sampler);
         }
 
         ssaoRootSignature->Initialize(GDeviceFactory::GetDevice());
     }
 
-    void SampleApp::BuildTexturesHeap()
-    {
+    void SampleApp::BuildTexturesHeap() {
         srvHeap = std::move(
-            GDeviceFactory::GetDevice(GraphicAdapterPrimary)->AllocateDescriptors(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                                                                                          loader.GetLoadTexturesCount()));
+            GDeviceFactory::GetDevice(GraphicAdapterPrimary)->AllocateDescriptors(
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                loader.GetLoadTexturesCount()));
 
         ssao->BuildDescriptors();
     }
 
-    void SampleApp::BuildShadersAndInputLayout()
-    {
+    void SampleApp::BuildShadersAndInputLayout() {
         constexpr D3D_SHADER_MACRO defines[] =
         {
             "FOG", "1",
@@ -987,8 +816,7 @@ namespace Common
         shaders["quadPS"] = std::move(
             std::make_unique<GShader>(L"Shaders\\Quad.hlsl", PixelShader, nullptr, "PS", "ps_5_1"));
 
-        for (auto&& pair : shaders)
-        {
+        for (auto &&pair: shaders) {
             pair.second->LoadAndCompile();
         }
 
@@ -1026,8 +854,7 @@ namespace Common
         };
     }
 
-    void SampleApp::BuildShapeGeometry()
-    {
+    void SampleApp::BuildShapeGeometry() {
         auto queue = GDeviceFactory::GetDevice()->GetCommandQueue();
         auto cmdList = queue->GetCommandList();
 
@@ -1037,11 +864,13 @@ namespace Common
         auto quad = loader.GenerateQuad(cmdList);
         models[L"quad"] = std::move(quad);
 
+        auto plane = loader.GenerateQuad(cmdList);
+        models[L"plane"] = std::move(plane);
+
         queue->WaitForFenceValue(queue->ExecuteCommandList(cmdList));
     }
 
-    void SampleApp::BuildPSOs()
-    {
+    void SampleApp::BuildPSOs() {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC basePsoDesc;
 
         ZeroMemory(&basePsoDesc, sizeof(D3D12_GRAPHICS_PIPELINE_STATE_DESC));
@@ -1212,16 +1041,13 @@ namespace Common
         psos[debugPso->GetRenderMode()] = std::move(debugPso);
         psos[quadPso->GetRenderMode()] = std::move(quadPso);
 
-        for (auto& pso : psos)
-        {
+        for (auto &pso: psos) {
             pso.second->Initialize(GDeviceFactory::GetDevice());
         }
     }
 
-    void SampleApp::BuildFrameResources()
-    {
-        for (int i = 0; i < globalCountFrameResources; ++i)
-        {
+    void SampleApp::BuildFrameResources() {
+        for (int i = 0; i < globalCountFrameResources; ++i) {
             frameResources.push_back(
                 std::make_unique<FrameResource>(GDeviceFactory::GetDevice(), 2,
                                                 static_cast<UINT>(gameObjects.size()),
@@ -1229,8 +1055,7 @@ namespace Common
         }
     }
 
-    void SampleApp::BuildMaterials()
-    {
+    void SampleApp::BuildMaterials() {
         auto seamless = std::make_shared<Material>(L"seamless", RenderMode::Opaque);
         seamless->FresnelR0 = Vector3(0.02f, 0.02f, 0.02f);
         seamless->Roughness = 0.1f;
@@ -1258,14 +1083,12 @@ namespace Common
 
         auto materials = loader.GetMaterials();
 
-        for (auto pair : materials)
-        {
+        for (auto pair: materials) {
             pair->InitMaterial(&srvHeap);
         }
     }
 
-    void SampleApp::BuildGameObjects()
-    {
+    void SampleApp::BuildGameObjects() {
         auto quadRitem = std::make_unique<GameObject>("Quad");
         auto renderer = std::make_shared<ModelRenderer>(GDeviceFactory::GetDevice(), models[L"quad"]);
         models[L"quad"]->SetMeshMaterial(0, loader.GetMaterial(loader.GetMaterialIndex(L"seamless")));
@@ -1307,149 +1130,42 @@ namespace Common
         gameObjects.push_back(std::move(sun3));
 
 
-        for (int i = 0; i < 11; ++i)
-        {
-            auto nano = CreateGOWithRenderer(models[L"nano"]);
-            nano->GetTransform()->SetPosition(Vector3::Right * -15.0f + Vector3::Forward * 12.0f * static_cast<float>(i));
-            nano->GetTransform()->SetEulerRotate(Vector3(0, -90, 0));
-
-            typedGameObjects[static_cast<uint8_t>(RenderMode::Opaque)].push_back(nano.get());
-            gameObjects.push_back(std::move(nano));
-
-
-            auto doom = CreateGOWithRenderer(models[L"doom"]);
-            doom->SetScale(0.08);
-            doom->GetTransform()->SetPosition(Vector3::Right * 15.0f + Vector3::Forward * 12.0f * static_cast<float>(i));
-            doom->GetTransform()->SetEulerRotate(Vector3(0, 90, 0));
-
-            typedGameObjects[static_cast<uint8_t>(RenderMode::Opaque)].push_back(doom.get());
-            gameObjects.push_back(std::move(doom));
-        }
-
-        for (int i = 0; i < 12; ++i)
-        {
-            for (int j = 0; j < 3; ++j)
-            {
-                auto atlas = CreateGOWithRenderer(models[L"atlas"]);
-                atlas->GetTransform()->SetPosition(
-                    Vector3::Right * -60.0f + Vector3::Right * -30.0f * static_cast<float>(j) + Vector3::Up * 11.0f + Vector3::Forward * 10.0f * static_cast<float>(i));
-                typedGameObjects[static_cast<uint8_t>(RenderMode::Opaque)].push_back(atlas.get());
-                gameObjects.push_back(std::move(atlas));
-
-
-                auto pbody = CreateGOWithRenderer(models[L"pbody"]);
-                pbody->GetTransform()->SetPosition(
-                    Vector3::Right * 130.0f + Vector3::Right * -30.0f * static_cast<float>(j) + Vector3::Up * 11.0f + Vector3::Forward * 10.0f * static_cast<float>(i));
-                typedGameObjects[static_cast<uint8_t>(RenderMode::Opaque)].push_back(pbody.get());
-                gameObjects.push_back(std::move(pbody));
-            }
-        }
-
-
-        auto platform = CreateGOWithRenderer(models[L"platform"]);
-        platform->SetScale(0.2);
-        platform->GetTransform()->SetEulerRotate(Vector3(90, 90, 0));
-        platform->GetTransform()->SetPosition(Vector3::Backward * -130);
-        typedGameObjects[static_cast<uint8_t>(RenderMode::Opaque)].push_back(platform.get());
-
-        auto rotater = std::make_unique<GameObject>();
-        rotater->GetTransform()->SetParent(platform->GetTransform().get());
-        rotater->GetTransform()->SetPosition(Vector3::Forward * 325 + Vector3::Left * 625);
-        rotater->GetTransform()->SetEulerRotate(Vector3(0, -90, 90));
-        //rotater->AddComponent(new Rotater(10));	
-
-
         auto camera = std::make_unique<GameObject>("MainCamera");
-        camera->GetTransform()->SetParent(rotater->GetTransform().get());
-        camera->GetTransform()->SetEulerRotate(Vector3(-30, 270, 0));
-        camera->GetTransform()->SetPosition(Vector3(-1000, 190, -32));
+
+        camera->GetTransform()->SetEulerRotate(Vector3(0, 0, 0));
+        camera->GetTransform()->SetPosition(Vector3(0, 5, -10));
         camera->AddComponent(std::make_shared<Camera>(AspectRatio()));
-        camera->AddComponent(std::make_shared<CameraController>());
-
+        camera->AddComponent(std::make_shared<CameraController>(25.0f, 100.0f, 100.0f));
         gameObjects.push_back(std::move(camera));
-        gameObjects.push_back(std::move(rotater));
+
+        models[L"plane"]->SetMeshMaterial(0, loader.GetMaterial(loader.GetMaterialIndex(L"seamless")));
+        auto plane = CreateGOWithRenderer(models[L"plane"]);
+        plane->GetTransform()->SetPosition(Vector3(0, 0, 0));
+        plane->GetTransform()->SetEulerRotate(Vector3(90, 0, 0));
+        plane->GetTransform()->SetScale({50.0f, 50.0f, 50.0f});
+
+        typedGameObjects[static_cast<uint8_t>(RenderMode::Opaque)].push_back(plane.get());
+        gameObjects.push_back(std::move(plane));
 
 
-        auto stair = CreateGOWithRenderer(models[L"stair"]);
-        stair->GetTransform()->SetParent(platform->GetTransform().get());
-        stair->SetScale(0.2);
-        stair->GetTransform()->SetEulerRotate(Vector3(0, 0, 90));
-        stair->GetTransform()->SetPosition(Vector3::Left * 700);
-        typedGameObjects[static_cast<uint8_t>(RenderMode::Opaque)].push_back(stair.get());
-
-
-        auto columns = CreateGOWithRenderer(models[L"columns"]);
-        columns->GetTransform()->SetParent(stair->GetTransform().get());
-        columns->SetScale(0.8);
-        columns->GetTransform()->SetEulerRotate(Vector3(0, 0, 90));
-        columns->GetTransform()->SetPosition(Vector3::Up * 2000 + Vector3::Forward * 900);
-        typedGameObjects[static_cast<uint8_t>(RenderMode::Opaque)].push_back(columns.get());
-
-        gameObjects.push_back(std::move(columns));
-        gameObjects.push_back(std::move(stair));
-        gameObjects.push_back(std::move(platform));
-
-        auto fountain = CreateGOWithRenderer(models[L"fountain"]);
-        fountain->SetScale(0.005);
-        fountain->GetTransform()->SetEulerRotate(Vector3(90, 0, 0));
-        fountain->GetTransform()->SetPosition(Vector3::Up * 35 + Vector3::Backward * 77);
-        typedGameObjects[static_cast<uint8_t>(RenderMode::Opaque)].push_back(fountain.get());
-        gameObjects.push_back(std::move(fountain));
-
-        auto mountDragon = CreateGOWithRenderer(models[L"mountDragon"]);
-        mountDragon->GetTransform()->SetEulerRotate(Vector3(90, 0, 0));
-        mountDragon->GetTransform()->SetPosition(Vector3::Right * -960 + Vector3::Up * 45 + Vector3::Backward * 775);
-
-
-        typedGameObjects[static_cast<uint8_t>(RenderMode::Opaque)].push_back(mountDragon.get());
-        gameObjects.push_back(std::move(mountDragon));
-
-
-        auto desertDragon = CreateGOWithRenderer(models[L"desertDragon"]);
-        desertDragon->GetTransform()->SetEulerRotate(Vector3(90, 0, 0));
-        desertDragon->GetTransform()->SetPosition(Vector3::Right * 960 + Vector3::Up * -5 + Vector3::Backward * 775);
-
-
-        typedGameObjects[static_cast<uint8_t>(RenderMode::Opaque)].push_back(desertDragon.get());
-        gameObjects.push_back(std::move(desertDragon));
-
-        auto griffon = CreateGOWithRenderer(models[L"griffon"]);
-        griffon->GetTransform()->SetEulerRotate(Vector3(90, 0, 0));
-        griffon->SetScale(0.8);
-        griffon->GetTransform()->SetPosition(Vector3::Right * -355 + Vector3::Up * -7 + Vector3::Backward * 17);
-
-
-        typedGameObjects[static_cast<uint8_t>(RenderMode::OpaqueAlphaDrop)].push_back(griffon.get());
-        gameObjects.push_back(std::move(griffon));
-
-        auto griffon1 = CreateGOWithRenderer(models[L"griffonOld"]);
-        griffon1->SetScale(0.8);
-        griffon1->GetTransform()->SetEulerRotate(Vector3(90, 0, 0));
-        griffon1->GetTransform()->SetPosition(Vector3::Right * 355 + Vector3::Up * -7 + Vector3::Backward * 17);
-
-        typedGameObjects[static_cast<uint8_t>(RenderMode::OpaqueAlphaDrop)].push_back(griffon1.get());
-        gameObjects.push_back(std::move(griffon1));
     }
 
-    std::unique_ptr<GameObject> SampleApp::CreateGOWithRenderer(std::shared_ptr<GModel> model)
-    {
+    std::unique_ptr<GameObject> SampleApp::CreateGOWithRenderer(std::shared_ptr<GModel> model) {
         auto man = std::make_unique<GameObject>();
         auto renderer = std::make_shared<ModelRenderer>(GDeviceFactory::GetDevice(), model);
         man->AddComponent(renderer);
         return man;
     }
 
-    void SampleApp::DrawGameObjects(const std::shared_ptr<GCommandList>& cmdList, const std::vector<GameObject*>& ritems)
-    {
+    void SampleApp::DrawGameObjects(const std::shared_ptr<GCommandList> &cmdList,
+                                    const std::vector<GameObject *> &ritems) {
         // For each render item...
-        for (auto& ri : ritems)
-        {
+        for (auto &ri: ritems) {
             ri->Draw(cmdList);
         }
     }
 
-    void SampleApp::DrawSceneToShadowMap(std::shared_ptr<GCommandList> cmdList)
-    {
+    void SampleApp::DrawSceneToShadowMap(std::shared_ptr<GCommandList> cmdList) {
         //Shadow Path Data
         cmdList->SetRootConstantBufferView(StandardShaderSlot::CameraData,
                                            *currentFrameResource->PassConstantUploadBuffer, 1);
@@ -1466,8 +1182,7 @@ namespace Common
         cmdList->FlushResourceBarriers();
     }
 
-    void SampleApp::DrawNormals(const std::shared_ptr<GCommandList>& cmdList)
-    {
+    void SampleApp::DrawNormals(const std::shared_ptr<GCommandList> &cmdList) {
         cmdList->SetViewports(&viewport, 1);
         cmdList->SetScissorRects(&rect, 1);
 
@@ -1502,23 +1217,19 @@ namespace Common
         cmdList->FlushResourceBarriers();
     }
 
-    void SampleApp::SortGO()
-    {
-        for (auto&& item : gameObjects)
-        {
+    void SampleApp::SortGO() {
+        for (auto &&item: gameObjects) {
             auto light = item->GetComponent<Light>();
-            if (light != nullptr)
-            {
+            if (light != nullptr) {
                 lights.push_back(light.get());
             }
 
             auto cam = item->GetComponent<Camera>();
-            if (cam != nullptr)
-            {
+            if (cam != nullptr) {
                 camera = (cam);
             }
         }
 
-        std::sort(lights.begin(), lights.end(), [](const Light* a, const Light* b) { return a->Type() < b->Type(); });
+        std::sort(lights.begin(), lights.end(), [](const Light *a, const Light *b) { return a->Type() < b->Type(); });
     }
 }
