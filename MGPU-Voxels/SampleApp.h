@@ -1,4 +1,5 @@
 #pragma once
+#include "src/Voxels/VoxelChunk.h"
 #include "AssetsLoader.h"
 #include "d3dApp.h"
 #include "GModel.h"
@@ -36,6 +37,7 @@ namespace Common
         const UINT maxPathMap = 3;
 
     private:
+        Voxels::VoxelChunk chunk;
         LRESULT MsgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) override;
 
         void OnResize() override;

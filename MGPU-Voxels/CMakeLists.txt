@@ -45,7 +45,7 @@ target_link_libraries(DirectXDependencies INTERFACE
     d3d12 dxgi dxguid d3dcompiler windowscodecs
 )
 
-# Build only the engine libraries used by this sample.
+# Build the shared engine libraries.
 foreach(lib IN ITEMS Allocator Utils Graphics Common)
     # Nested benchmark services are not used by MGPU-Voxels.
     file(GLOB sources CONFIGURE_DEPENDS "${repo}/${lib}/*.cpp")
@@ -58,39 +58,58 @@ target_link_libraries(Utils PUBLIC DirectXDependencies)
 target_link_libraries(Graphics PUBLIC Allocator Utils)
 target_link_libraries(Common PUBLIC Graphics)
 
-add_executable(MGPU-Voxels WIN32
-    Source.cpp SampleApp.cpp SampleApp.h FrameResource.cpp FrameResource.h
+add_library(VoxelGeometry STATIC
+    src/Voxels/VoxelChunk.cpp
+    src/Voxels/VoxelChunk.h
+    src/Voxels/VoxelMesher.cpp
+    src/Voxels/VoxelMesher.h
+    src/Voxels/VoxelModelBuilder.cpp
+    src/Voxels/VoxelModelBuilder.h
 )
-target_compile_options(MGPU-Voxels PRIVATE /fp:fast)
-target_link_libraries(MGPU-Voxels PRIVATE Common)
-set_target_properties(MGPU-Voxels PROPERTIES
-    VS_DEBUGGER_WORKING_DIRECTORY "$<TARGET_FILE_DIR:MGPU-Voxels>"
-)
+target_include_directories(VoxelGeometry PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(VoxelGeometry PUBLIC Common)
 
+function(add_sample target source_dir runtime resource_target)
+    add_executable(${target} WIN32
+        "${source_dir}/Source.cpp"
+        "${source_dir}/SampleApp.cpp" "${source_dir}/SampleApp.h"
+        "${source_dir}/FrameResource.cpp" "${source_dir}/FrameResource.h"
+    )
+    target_compile_options(${target} PRIVATE /fp:fast)
+    target_link_libraries(${target} PRIVATE VoxelGeometry)
+    set_target_properties(${target} PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${runtime}"
+        VS_DEBUGGER_WORKING_DIRECTORY "$<TARGET_FILE_DIR:${target}>"
+    )
 
-set(runtime "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>")
-set_target_properties(MGPU-Voxels PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${runtime}")
-set(data "${repo}/Data/Common")
-if(IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/Data")
-    list(APPEND data "${CMAKE_CURRENT_SOURCE_DIR}/Data")
-endif()
+    set(data "${repo}/Data/Common")
+    if(IS_DIRECTORY "${source_dir}/Data")
+        list(APPEND data "${source_dir}/Data")
+    endif()
+    file(GLOB_RECURSE data_files CONFIGURE_DEPENDS
+        "${repo}/Data/Common/*" "${source_dir}/Data/*")
+    add_custom_command(
+        OUTPUT "${runtime}/Data/.copied"
+        COMMAND "${CMAKE_COMMAND}" -E copy_directory_if_different ${data} "${runtime}/Data"
+        COMMAND "${CMAKE_COMMAND}" -E touch "${runtime}/Data/.copied"
+        DEPENDS ${data_files} "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt"
+        VERBATIM
+    )
+    add_custom_target(${resource_target}
+        DEPENDS "${runtime}/Data/.copied"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${assimp}/x64/v143/bin/${assimp_name}.dll"
+            "${WinPixEventRuntime}/bin/x64/WinPixEventRuntime.dll" "${runtime}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_directory_if_different
+            "${repo}/Shaders/Common" "${source_dir}/Shaders" "${runtime}/Shaders"
+        VERBATIM
+    )
+    add_dependencies(${target} ${resource_target})
+endfunction()
 
-file(GLOB_RECURSE data_files CONFIGURE_DEPENDS
-    "${repo}/Data/Common/*" "${CMAKE_CURRENT_SOURCE_DIR}/Data/*")
-add_custom_command(
-    OUTPUT "${runtime}/Data/.copied"
-    COMMAND "${CMAKE_COMMAND}" -E copy_directory_if_different ${data} "${runtime}/Data"
-    COMMAND "${CMAKE_COMMAND}" -E touch "${runtime}/Data/.copied"
-    DEPENDS ${data_files} "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt"
-    VERBATIM
+add_sample(MGPU-Voxels "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>" VoxelResources)
+target_sources(MGPU-Voxels PRIVATE
+    src/Controllers/Camera/VoxelCameraController.cpp
+    src/Controllers/Camera/VoxelCameraController.h
 )
-add_custom_target(VoxelResources
-    DEPENDS "${runtime}/Data/.copied"
-    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-        "${assimp}/x64/v143/bin/${assimp_name}.dll"
-        "${WinPixEventRuntime}/bin/x64/WinPixEventRuntime.dll" "${runtime}"
-    COMMAND "${CMAKE_COMMAND}" -E copy_directory_if_different
-        "${repo}/Shaders/Common" "${CMAKE_CURRENT_SOURCE_DIR}/Shaders" "${runtime}/Shaders"
-    VERBATIM
-)
-add_dependencies(MGPU-Voxels VoxelResources)
+add_sample(SingleGPU "${repo}/SingleGPU" "${CMAKE_CURRENT_BINARY_DIR}/SingleGPU/$<CONFIG>" SingleGPUResources)

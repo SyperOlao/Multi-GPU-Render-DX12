@@ -1,9 +1,11 @@
 #include "SampleApp.h"
+#include "src/Voxels/VoxelMesher.h"
+#include "src/Voxels/VoxelModelBuilder.h"
 #include <DirectXTex.h>
 #include <ppl.h>
 #include "AssetsLoader.h"
 #include "Camera.h"
-#include "CameraController.h"
+#include "src/Controllers/Camera/VoxelCameraController.h"
 #include "d3dx12.h"
 #include "GameObject.h"
 #include "GCommandList.h"
@@ -636,7 +638,6 @@ namespace Common {
     }
 
     void SampleApp::LoadStudyTexture(const std::shared_ptr<GCommandList> &cmdList) {
-
         auto skyTex = GTexture::LoadTextureFromFile(L"Data\\Textures\\skymap.dds", cmdList);
         skyTex->SetName(L"skyTex");
         loader.AddTexture(skyTex);
@@ -645,10 +646,10 @@ namespace Common {
         seamless->SetName(L"seamless");
         loader.AddTexture(seamless);
 
-        auto normal = GTexture::LoadTextureFromFile(L"Data\\Textures\\default_nmap.dds", cmdList, TextureUsage::Normalmap);
+        auto normal = GTexture::LoadTextureFromFile(L"Data\\Textures\\default_nmap.dds", cmdList,
+                                                    TextureUsage::Normalmap);
         normal->SetName(L"defaultNormalMap");
         loader.AddTexture(normal);
-
     }
 
     void SampleApp::SetDefaultMaterialForModel(ModelRenderer *renderer) {
@@ -864,8 +865,15 @@ namespace Common {
         auto quad = loader.GenerateQuad(cmdList);
         models[L"quad"] = std::move(quad);
 
-        auto plane = loader.GenerateQuad(cmdList);
-        models[L"plane"] = std::move(plane);
+        chunk.SetSolid(0, 0, 0, true);
+        chunk.SetSolid(1, 0, 0, true);
+
+        const auto data = Voxels::VoxelMesher::Build(chunk);
+        auto model = Voxels::VoxelModelBuilder::Upload(data, cmdList);
+        if (model) {
+            models[L"chunk"] = std::move(model);
+        }
+
 
         queue->WaitForFenceValue(queue->ExecuteCommandList(cmdList));
     }
@@ -1133,20 +1141,23 @@ namespace Common {
         auto camera = std::make_unique<GameObject>("MainCamera");
 
         camera->GetTransform()->SetEulerRotate(Vector3(0, 0, 0));
-        camera->GetTransform()->SetPosition(Vector3(0, 5, -10));
+        camera->GetTransform()->SetPosition(Vector3(0, 0, 5));
         camera->AddComponent(std::make_shared<Camera>(AspectRatio()));
-        camera->AddComponent(std::make_shared<CameraController>(25.0f, 100.0f, 100.0f));
+        camera->AddComponent(std::make_shared<VoxelCameraController>());
         gameObjects.push_back(std::move(camera));
 
-        models[L"plane"]->SetMeshMaterial(0, loader.GetMaterial(loader.GetMaterialIndex(L"seamless")));
-        auto plane = CreateGOWithRenderer(models[L"plane"]);
-        plane->GetTransform()->SetPosition(Vector3(0, 0, 0));
-        plane->GetTransform()->SetEulerRotate(Vector3(90, 0, 0));
-        plane->GetTransform()->SetScale({50.0f, 50.0f, 50.0f});
+        const auto found = models.find(L"chunk");
+        if (found != models.end()) {
+            const auto& model = found->second;
+            const auto materialIndex = loader.GetMaterialIndex(L"seamless");
+            model->SetMeshMaterial(0, loader.GetMaterial(materialIndex));
 
-        typedGameObjects[static_cast<uint8_t>(RenderMode::Opaque)].push_back(plane.get());
-        gameObjects.push_back(std::move(plane));
-
+            auto obj = CreateGOWithRenderer(model);
+            obj->GetTransform()->SetEulerRotate(Vector3(-0.5f, 0, 0));
+            const auto pass = static_cast<uint8_t>(RenderMode::Opaque);
+            typedGameObjects[pass].push_back(obj.get());
+            gameObjects.push_back(std::move(obj));
+        }
 
     }
 
