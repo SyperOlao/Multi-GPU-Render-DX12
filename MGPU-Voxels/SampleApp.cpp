@@ -239,6 +239,9 @@ namespace Common {
                     if (keycode == (VK_F2) && keyboard.KeyIsPressed(VK_F2)) {
                         pathMapShow = (pathMapShow + 1) % maxPathMap;
                     }
+                    if (keycode == (VK_F3) && !(lParam & 0x40000000)) {
+                        showVoxelGrid = !showVoxelGrid;
+                    }
                 }
             }
 
@@ -368,8 +371,11 @@ namespace Common {
         cmdList->SetPipelineState(*psos[RenderMode::SkyBox]);
         DrawGameObjects(cmdList, typedGameObjects[static_cast<int>(RenderMode::SkyBox)]);
 
-        cmdList->SetPipelineState(*psos[RenderMode::Opaque]);
-        DrawGameObjects(cmdList, typedGameObjects[static_cast<int>(RenderMode::Opaque)]);
+        for (auto *object : typedGameObjects[static_cast<int>(RenderMode::Opaque)]) {
+            const auto &pipeline = showVoxelGrid && object == voxelObject ? voxelGridPSO : psos[RenderMode::Opaque];
+            cmdList->SetPipelineState(*pipeline);
+            object->Draw(cmdList);
+        }
 
         cmdList->SetPipelineState(*psos[RenderMode::OpaqueAlphaDrop]);
         DrawGameObjects(cmdList, typedGameObjects[static_cast<int>(RenderMode::OpaqueAlphaDrop)]);
@@ -816,7 +822,10 @@ namespace Common {
             std::make_unique<GShader>(L"Shaders\\Quad.hlsl", VertexShader, nullptr, "VS", "vs_5_1"));
         shaders["quadPS"] = std::move(
             std::make_unique<GShader>(L"Shaders\\Quad.hlsl", PixelShader, nullptr, "PS", "ps_5_1"));
-
+        shaders["VoxelGridVS"] =
+            std::make_unique<GShader>(L"Shaders\\Default.hlsl", VertexShader, nullptr, "GridVS", "vs_5_1");
+        shaders["VoxelGridPS"] =
+            std::make_unique<GShader>(L"Shaders\\Default.hlsl", PixelShader, nullptr, "GridPS", "ps_5_1");
         for (auto &&pair: shaders) {
             pair.second->LoadAndCompile();
         }
@@ -865,10 +874,22 @@ namespace Common {
         auto quad = loader.GenerateQuad(cmdList);
         models[L"quad"] = std::move(quad);
 
-        chunk.SetSolid(0, 0, 0, true);
-        chunk.SetSolid(1, 0, 0, true);
+        // chunk.SetSolid(0, 0, 0, true);
+        // chunk.SetSolid(1, 0, 0, true);
+        // chunk.SetSolid(1, 1, 0, true);
+        // chunk.SetSolid(1, 0, 0, false);
+        for (int x = 0; x < Voxels::VoxelChunk::Size; ++x) {
+            for (int y = 0; y < Voxels::VoxelChunk::Size; ++y) {
+                for (int z = 0; z < Voxels::VoxelChunk::Size; ++z) {
+                    if (z==5 && y == Voxels::VoxelChunk::Size-1 && x ==  Voxels::VoxelChunk::Size-1) {
+                        continue;
+                    }
+                    chunk.SetSolid(x, y, z, true);
+                }
+            }
+        }
 
-        const auto data = Voxels::VoxelMesher::Build(chunk);
+        const auto data = Voxels::VoxelMesher::BuildGreedyMeshing(chunk);
         auto model = Voxels::VoxelModelBuilder::Upload(data, cmdList);
         if (model) {
             models[L"chunk"] = std::move(model);
@@ -905,6 +926,13 @@ namespace Common {
         opaquePSO->SetPsoDesc(basePsoDesc);
         depthStencilDesc = CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT);
         opaquePSO->SetDepthStencilState(depthStencilDesc);
+
+        auto gridDesc = opaquePSO->GetPsoDescription();
+        gridDesc.VS = shaders["VoxelGridVS"]->GetShaderResource();
+        gridDesc.PS = shaders["VoxelGridPS"]->GetShaderResource();
+        voxelGridPSO = std::make_unique<GraphicPSO>();
+        voxelGridPSO->SetPsoDesc(gridDesc);
+        voxelGridPSO->Initialize(GDeviceFactory::GetDevice());
 
         auto alphaDropPso = std::make_unique<GraphicPSO>(RenderMode::OpaqueAlphaDrop);
         alphaDropPso->SetPsoDesc(opaquePSO->GetPsoDescription());
@@ -1148,17 +1176,17 @@ namespace Common {
 
         const auto found = models.find(L"chunk");
         if (found != models.end()) {
-            const auto& model = found->second;
+            const auto &model = found->second;
             const auto materialIndex = loader.GetMaterialIndex(L"seamless");
             model->SetMeshMaterial(0, loader.GetMaterial(materialIndex));
 
             auto obj = CreateGOWithRenderer(model);
             obj->GetTransform()->SetEulerRotate(Vector3(-0.5f, 0, 0));
+            voxelObject = obj.get();
             const auto pass = static_cast<uint8_t>(RenderMode::Opaque);
             typedGameObjects[pass].push_back(obj.get());
             gameObjects.push_back(std::move(obj));
         }
-
     }
 
     std::unique_ptr<GameObject> SampleApp::CreateGOWithRenderer(std::shared_ptr<GModel> model) {

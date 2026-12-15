@@ -12,8 +12,11 @@
 namespace Voxels {
     class VoxelMesher {
     public:
-        static GeometryGenerator::MeshData Build(
+        static GeometryGenerator::MeshData BuildCulling(
             const VoxelChunk &chunk);
+
+        static GeometryGenerator::MeshData BuildGreedyMeshing(
+           const VoxelChunk &chunk);
     };
 }
 #endif //MGPU_VOXELS_VOXELMESHER_H

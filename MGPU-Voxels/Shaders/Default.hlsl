@@ -19,6 +19,11 @@ struct VertexOut
     float2 TexC : TEXCOORD;
 };
 
+struct GridVertexOut
+{
+    VertexOut Surface;
+    float2 QuadUV : TEXCOORD1;
+};
 
 VertexOut VS(VertexIn vin)
 {
@@ -105,4 +110,27 @@ float4 PS(VertexOut pin) : SV_Target
     //litColor.a = diffuseAlbedo.a;
 
     return litColor;
+}
+
+GridVertexOut GridVS(VertexIn vin, uint vertexID : SV_VertexID)
+{
+    GridVertexOut vout;
+    vout.Surface = VS(vin);
+
+    // Both voxel meshers emit four consecutive, unshared vertices per quad.
+    uint corner = vertexID % 4u;
+    vout.QuadUV = float2(corner == 1u || corner == 2u, corner >= 2u);
+    return vout;
+}
+
+float4 GridPS(GridVertexOut pin) : SV_Target
+{
+    float2 edge = min(pin.QuadUV, 1.0f - pin.QuadUV);
+    float2 uvPerPixel = max(fwidth(pin.QuadUV), 0.000001f);
+    float2 pixelDistance = edge / uvPerPixel;
+    float outline = 1.0f - smoothstep(0.65f, 1.35f, min(pixelDistance.x, pixelDistance.y));
+
+    float4 surface = PS(pin.Surface);
+    surface.rgb = lerp(surface.rgb, float3(1.0f, 0.12f, 0.04f), outline);
+    return surface;
 }

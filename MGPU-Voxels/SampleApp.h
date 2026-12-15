@@ -38,6 +38,9 @@ namespace Common
 
     private:
         Voxels::VoxelChunk chunk;
+        bool showVoxelGrid = false;
+        GameObject* voxelObject = nullptr;
+        std::unique_ptr<GraphicPSO> voxelGridPSO;
         LRESULT MsgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) override;
 
         void OnResize() override;
