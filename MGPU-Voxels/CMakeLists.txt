@@ -111,5 +111,34 @@ add_sample(MGPU-Voxels "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR
 target_sources(MGPU-Voxels PRIVATE
     src/Controllers/Camera/VoxelCameraController.cpp
     src/Controllers/Camera/VoxelCameraController.h
+    src/App/BuildDemoScene.cpp
+    src/App/BuildDemoScene.h
+    src/Scene/Scene.cpp
+    src/Scene/Scene.h
+    src/Scene/RenderScene.cpp
+    src/Scene/RenderScene.h
+    src/Scene/ISceneModule.h
+    src/Scene/SceneModules.cpp
+    src/Scene/SceneModules.h
+    src/Modules/Voxels/VoxelModule.cpp
+    src/Modules/Voxels/VoxelModule.h
+    src/Modules/Demo/CameraModule.cpp
+    src/Modules/Demo/CameraModule.h
+    src/Modules/Demo/LightingModule.cpp
+    src/Modules/Demo/LightingModule.h
+    src/Modules/Demo/SkyModule.cpp
+    src/Modules/Demo/SkyModule.h
+    src/Modules/Demo/FloorModule.cpp
+    src/Modules/Demo/FloorModule.h
+    src/Assets/VoxelAssets.cpp
+    src/Assets/VoxelAssets.h
+    src/Rendering/VoxelRenderer.cpp
+    src/Rendering/VoxelRenderer.h
+    src/Rendering/VoxelPipelines.cpp
+    src/Rendering/VoxelPipelines.h
+    src/Rendering/RenderTargets.cpp
+    src/Rendering/RenderTargets.h
+    src/Rendering/FrameRing.cpp
+    src/Rendering/FrameRing.h
 )
 add_sample(SingleGPU "${repo}/SingleGPU" "${CMAKE_CURRENT_BINARY_DIR}/SingleGPU/$<CONFIG>" SingleGPUResources)

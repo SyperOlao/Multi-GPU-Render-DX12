@@ -33,6 +33,11 @@ namespace PEPEngine::Graphics
         static std::vector<std::shared_ptr<GDevice>> hardwareDevices;
         static std::shared_ptr<GDevice> wrapDevice;
         static std::vector<std::shared_ptr<GDevice>> devicesWithWarp;
+        struct DeviceLifetime
+        {
+            ~DeviceLifetime();
+        };
+        static DeviceLifetime deviceLifetime;
 
         static std::vector<ComPtr<IDXGIAdapter3>> GetAdapters();
         static std::vector<ComPtr<IDXGIAdapter3>> adapters;

@@ -193,6 +193,17 @@ namespace PEPEngine::Graphics
     std::vector<std::shared_ptr<GDevice>> GDeviceFactory::hardwareDevices = CreateDevices();
     std::shared_ptr<GDevice> GDeviceFactory::wrapDevice = nullptr;
     std::vector<std::shared_ptr<GDevice>> GDeviceFactory::devicesWithWarp;
+    // Destroy this guard first, while the factory still owns every device.
+    GDeviceFactory::DeviceLifetime GDeviceFactory::deviceLifetime;
+
+    GDeviceFactory::DeviceLifetime::~DeviceLifetime()
+    {
+        for (const auto& device : hardwareDevices)
+            if (device)
+                device->Shutdown();
+        if (wrapDevice)
+            wrapDevice->Shutdown();
+    }
 
     ComPtr<IDXGIFactory4> GDeviceFactory::CreateFactory()
     {

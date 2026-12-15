@@ -1,0 +1,52 @@
+//
+// Created by SyperOlao on 15.12.2026.
+//
+#pragma once
+#include "RenderScene.h"
+#include "GameObject.h"
+#include "Camera.h"
+#include <memory>
+#ifndef MGPU_VOXELS_SCENE_H
+#define MGPU_VOXELS_SCENE_H
+
+namespace Common {
+    enum class ObjectKind { MainCamera, DirectionalLight, Sky, Floor, Chunk };
+
+    [[nodiscard]] std::unique_ptr<GameObject> MakeSceneObject(ObjectKind kind);
+
+    class Scene {
+    public:
+        EntityId AddObject(std::unique_ptr<GameObject> object);
+
+        [[nodiscard]] GameObject *FindObject(EntityId id) const;
+
+        void RemoveObject(EntityId id);
+
+        void SetRenderable(EntityId id, RenderableDesc desc);
+
+        void SetActiveCamera(EntityId id);
+
+        void SetShadowCaster(EntityId id);
+
+        [[nodiscard]] std::shared_ptr<Camera> ActiveCamera() const;
+
+        void UpdateObjects() const;
+
+        [[nodiscard]] RenderScene BuildRenderScene() const;
+
+    private:
+        struct Entry {
+            EntityId id;
+            std::unique_ptr<GameObject> object;
+            std::optional<RenderableDesc> renderable;
+        };
+        std::vector<Entry> objects_;
+        EntityId nextId_ = 1;
+        EntityId activeCamera_ = 0;
+        EntityId shadowCaster_ = 0;
+        DirectX::BoundingSphere shadowBounds_{{0, 0, 0}, 175.0f};
+    };
+}
+
+
+#endif //MGPU_VOXELS_SCENE_H

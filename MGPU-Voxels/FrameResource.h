@@ -1,21 +1,39 @@
 #pragma once
 #include "DirectXBuffers.h"
 #include "ShaderBuffersData.h"
+#include "DirectXBuffers.h"
+#include "Scene/RenderScene.h"
+#include "GModel.h"
+#include <vector>
 
 using namespace PEPEngine;
 using namespace Graphics;
 
+namespace Common {
+    struct DrawItem {
+        std::shared_ptr<GModel> model;
+        UINT submesh;
+        UINT objectIndex;
+        MeshLayout layout;
+        RenderLayer layer;
+        bool castsShadow;
+        bool writesNormals;
+    };
 
-struct FrameResource
-{
-    FrameResource(std::shared_ptr<GDevice> primeDevice, UINT passCount, UINT objectCount, UINT materialCount);
-    FrameResource(const FrameResource& rhs) = delete;
-    FrameResource& operator=(const FrameResource& rhs) = delete;
-    ~FrameResource();
+    struct FrameResource
+    {
+        FrameResource(const std::shared_ptr<GDevice>& device, UINT materialCount);
+        void EnsureObjectCapacity(const std::shared_ptr<GDevice>& device, UINT count);
 
-    std::shared_ptr<ConstantUploadBuffer<PassConstants>> PassConstantUploadBuffer = nullptr;
-    std::shared_ptr<ConstantUploadBuffer<SsaoConstants>> SsaoConstantUploadBuffer = nullptr;
-    std::shared_ptr<StructuredUploadBuffer<MaterialConstants>> MaterialBuffer = nullptr;
+        FrameResource& operator=(const FrameResource& rhs) = delete;
+        ~FrameResource();
 
-    UINT64 FenceValue = 0;
-};
+        std::shared_ptr<ConstantUploadBuffer<PassConstants>> passBuffer;
+        std::shared_ptr<ConstantUploadBuffer<SsaoConstants>> ssaoBuffer;
+        std::shared_ptr<ConstantUploadBuffer<ObjectConstants>> objectBuffer;
+        std::shared_ptr<StructuredUploadBuffer<MaterialConstants>> materialBuffer;
+        std::vector<DrawItem> draws;
+        UINT64 fenceValue = 0;
+        bool hasShadowLight = false;
+    };
+}

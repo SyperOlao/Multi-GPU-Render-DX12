@@ -290,6 +290,12 @@ namespace PEPEngine::Graphics
         {
             IsExecutorAlive = false;
             CommandListExecutorThread.join();
+
+            // Pooled lists retain their queue. Drain the pool after the worker stops adding lists.
+            std::shared_ptr<GCommandList> list;
+            while (availableCommandLists.TryPop(list))
+                list.reset();
+            createdCommandList.clear();
         }
     }
 
