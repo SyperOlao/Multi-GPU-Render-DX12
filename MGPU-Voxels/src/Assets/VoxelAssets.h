@@ -2,6 +2,7 @@
 // Created by SyperOlao on 15.12.2026.
 //
 #pragma once
+#include "Enums.h"
 #include "Scene/RenderScene.h"
 #include "AssetsLoader.h"
 #include "GModel.h"
@@ -14,9 +15,6 @@
 
 namespace Common {
     struct FrameResource;
-
-    enum class BuiltinMaterial { Seamless, Sky };
-    enum class BuiltinMesh { Sphere, Quad };
 
     class VoxelAssets {
     public:
@@ -52,8 +50,6 @@ namespace Common {
         void PublishCompletedUploads(const GCommandQueue& queue);
 
     private:
-        enum class BuiltinTexture { Sky, Seamless, DefaultNormal };
-
         void LoadStudyTexture(const std::shared_ptr<GCommandList>& cmdList);
         void GenerateMipMaps();
         void BuildMaterials();

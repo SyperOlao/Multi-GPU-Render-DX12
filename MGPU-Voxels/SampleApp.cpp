@@ -1,6 +1,8 @@
 #include "SampleApp.h"
 #include "App/BuildDemoScene.h"
 #include "GDeviceFactory.h"
+#include "Modules/Voxels/VoxelModule.h"
+#include <windowsx.h>
 #include "Window.h"
 
 namespace Common {
@@ -8,8 +10,10 @@ namespace Common {
     }
 
     SampleApp::~SampleApp() {
+        ready_ = false;
+        voxels_ = nullptr;
         if (graphics_)
-            Flush();
+            D3DApp::Flush();
         camera.reset();
         if (assets_)
             modules_.DetachAll(scene_, *assets_);
@@ -26,7 +30,7 @@ namespace Common {
         auto cmd = graphics_->GetCommandList();
         assets_->RecordStartupModels(cmd);
         renderer_.Initialize(device, cmd, *MainWindow, *assets_);
-        BuildDemoScene(modules_, AspectRatio());
+        voxels_ = &BuildDemoScene(modules_, AspectRatio());
         modules_.AttachAll(scene_, *assets_);
         camera = scene_.ActiveCamera();
         auto uploads = assets_->RecordUploads(cmd);
@@ -65,11 +69,14 @@ namespace Common {
         modules_.UpdateAll(scene_, *assets_, timer.DeltaTime());
         scene_.UpdateObjects();
         camera = scene_.ActiveCamera();
-        if (!camera)
+        if (!camera) {
+            pickCamera_.reset();
             return;
+        }
         const auto snapshot = scene_.BuildRenderScene();
         auto &frame = frames_.Acquire(*graphics_);
         renderer_.PrepareFrame(frame, snapshot, *assets_, timer, debug_);
+        pickCamera_ = snapshot.camera;
         prepared_ = &frame;
     }
 
@@ -116,39 +123,61 @@ namespace Common {
                 mouse.OnMouseMove(x, y);
                 return 0;
             }
-            case WM_LBUTTONDOWN: {
-                int x = LOWORD(lParam);
-                int y = HIWORD(lParam);
-                mouse.OnLeftPressed(x, y);
+            case WM_LBUTTONDOWN:
+            case WM_MBUTTONDOWN: {
+                const int x = GET_X_LPARAM(lParam);
+                const int y = GET_Y_LPARAM(lParam);
+
+                const bool place = msg == WM_MBUTTONDOWN;
+
+                if (place)
+                    mouse.OnMiddlePressed(x, y);
+                else
+                    mouse.OnLeftPressed(x, y);
+
+                if (CanRender() && voxels_ && pickCamera_) {
+                    voxels_->EditAt(
+                        scene_,
+                        *pickCamera_,
+                        x,
+                        y,
+                        MainWindow->GetClientWidth(),
+                        MainWindow->GetClientHeight(),
+                        place
+                    );
+                }
+
                 return 0;
             }
+
             case WM_RBUTTONDOWN: {
-                int x = LOWORD(lParam);
-                int y = HIWORD(lParam);
+                const int x = GET_X_LPARAM(lParam);
+                const int y = GET_Y_LPARAM(lParam);
+
                 mouse.OnRightPressed(x, y);
                 return 0;
             }
-            case WM_MBUTTONDOWN: {
-                int x = LOWORD(lParam);
-                int y = HIWORD(lParam);
-                mouse.OnMiddlePressed(x, y);
-                return 0;
-            }
+
             case WM_LBUTTONUP: {
-                int x = LOWORD(lParam);
-                int y = HIWORD(lParam);
+                const int x = GET_X_LPARAM(lParam);
+                const int y = GET_Y_LPARAM(lParam);
+
                 mouse.OnLeftReleased(x, y);
                 return 0;
             }
+
             case WM_RBUTTONUP: {
-                int x = LOWORD(lParam);
-                int y = HIWORD(lParam);
+                const int x = GET_X_LPARAM(lParam);
+                const int y = GET_Y_LPARAM(lParam);
+
                 mouse.OnRightReleased(x, y);
                 return 0;
             }
+
             case WM_MBUTTONUP: {
-                int x = LOWORD(lParam);
-                int y = HIWORD(lParam);
+                const int x = GET_X_LPARAM(lParam);
+                const int y = GET_Y_LPARAM(lParam);
+
                 mouse.OnMiddleReleased(x, y);
                 return 0;
             }
@@ -177,6 +206,15 @@ namespace Common {
                     debug_.view = static_cast<DebugView>((static_cast<int>(debug_.view) + 1) % 3);
                 if (!repeat && key == VK_F3)
                     debug_.showVoxelGrid = !debug_.showVoxelGrid;
+                if (!repeat && ready_ && voxels_) {
+                    switch (key) {
+                        case VK_F4: voxels_->ToggleMeshingMode(); break;
+                        case VK_F5: voxels_->Fill(ChunkPattern::Full); break;
+                        case VK_F6: voxels_->Fill(ChunkPattern::Random); break;
+                        case VK_F7: voxels_->Fill(ChunkPattern::Checkerboard); break;
+                        default: break;
+                    }
+                }
                 return 0;
             }
             case WM_CHAR: {

@@ -2,6 +2,7 @@
 // Created by SyperOlao on 15.12.2026.
 //
 #pragma once
+#include "Enums.h"
 #include "d3dUtil.h"
 #include "GraphicPSO.h"
 #include "GShader.h"
@@ -25,16 +26,6 @@ namespace Common {
         GraphicPSO &VoxelGrid() const;
 
     private:
-        enum class ShaderId {
-            StandardVS, OpaquePS, AlphaDropPS,
-            ShadowVS, ShadowOpaquePS, ShadowOpaqueDropPS,
-            SkyBoxVS, SkyBoxPS,
-            TreeSpriteVS, TreeSpriteGS, TreeSpritePS,
-            DrawNormalsVS, DrawNormalsPS, DrawNormalsAlphaDropPS,
-            SsaoVS, SsaoPS, SsaoBlurVS, SsaoBlurPS,
-            QuadVS, QuadPS, VoxelGridVS, VoxelGridPS
-        };
-
         void BuildShadersAndInputLayout();
 
         void BuildRootSignature(UINT textureCount);

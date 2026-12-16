@@ -11,11 +11,14 @@
 #include "Modules/Voxels/VoxelModule.h"
 
 namespace Common {
-    void BuildDemoScene(SceneModules& modules, float aspectRatio) {
+    VoxelModule &BuildDemoScene(SceneModules &modules, float aspectRatio) {
         modules.Add(std::make_unique<CameraModule>(aspectRatio));
         modules.Add(std::make_unique<LightingModule>());
         modules.Add(std::make_unique<SkyModule>());
-        modules.Add(std::make_unique<VoxelModule>(MeshingMode::Greedy));
-        // modules.Add(std::make_unique<FloorModule>());
+
+        auto voxels = std::make_unique<VoxelModule>(MeshingMode::Greedy);
+        VoxelModule &result = *voxels;
+        modules.Add(std::move(voxels));
+        return result;
     }
 }

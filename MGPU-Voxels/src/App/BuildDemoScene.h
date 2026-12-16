@@ -7,8 +7,8 @@
 #pragma once
 namespace Common {
     class SceneModules;
-
-    void BuildDemoScene(SceneModules &modules, float aspectRatio);
+    class VoxelModule;
+    VoxelModule&  BuildDemoScene(SceneModules &modules, float aspectRatio);
 }
 
 

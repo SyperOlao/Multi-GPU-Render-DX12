@@ -6,6 +6,8 @@
 #include "Rendering/VoxelRenderer.h"
 
 namespace Common {
+    class VoxelModule;
+
     class SampleApp final : public D3DApp {
     public:
         explicit SampleApp(HINSTANCE instance);
@@ -22,6 +24,8 @@ namespace Common {
         std::unique_ptr<VoxelAssets> assets_;
         Scene scene_;
         SceneModules modules_;
+        VoxelModule* voxels_ = nullptr;
+        std::optional<CameraView> pickCamera_;
         VoxelRenderer renderer_;
         FrameRing frames_;
         FrameResource* prepared_ = nullptr;

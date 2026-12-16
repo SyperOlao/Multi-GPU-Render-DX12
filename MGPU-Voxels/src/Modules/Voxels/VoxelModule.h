@@ -6,15 +6,11 @@
 #define MGPU_VOXELS_VOXELMODULE_H
 
 #pragma once
+#include "Enums.h"
 #include "Scene/ISceneModule.h"
 #include "Scene/RenderScene.h"
 #include "Voxels/VoxelChunk.h"
 namespace Common {
-    enum class MeshingMode {
-        Culling,
-        Greedy
-    };
-
     class VoxelModule final : public ISceneModule {
     public:
         explicit VoxelModule(MeshingMode mode);
@@ -24,6 +20,10 @@ namespace Common {
         void SetBlock(int x, int y, int z, bool solid);
         void SetMeshingMode(MeshingMode mode);
 
+        void ToggleMeshingMode();
+        void Fill(ChunkPattern pattern);
+        void EditAt(const Scene& scene, const CameraView& view,
+                    int x, int y, int width, int height, bool place);
     private:
         void BuildMesh(VoxelAssets& assets);
         Voxels::VoxelChunk chunk_;

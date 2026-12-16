@@ -2,6 +2,7 @@
 // Created by SyperOlao on 15.12.2026.
 //
 #pragma once
+#include "Enums.h"
 #include "RenderScene.h"
 #include "GameObject.h"
 #include "Camera.h"
@@ -10,8 +11,6 @@
 #define MGPU_VOXELS_SCENE_H
 
 namespace Common {
-    enum class ObjectKind { MainCamera, DirectionalLight, Sky, Floor, Chunk };
-
     [[nodiscard]] std::unique_ptr<GameObject> MakeSceneObject(ObjectKind kind);
 
     class Scene {

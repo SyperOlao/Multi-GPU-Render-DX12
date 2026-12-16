@@ -2,6 +2,7 @@
 // Created by SyperOlao on 15.12.2026.
 //
 #pragma once
+#include "Enums.h"
 #include "FrameRing.h"
 #include "RenderTargets.h"
 #include "VoxelPipelines.h"
@@ -12,11 +13,6 @@
 
 
 namespace Common {
-    enum class DebugView {
-        None,
-        ShadowMap,
-        Ssao
-    };
     struct DebugOptions {
         DebugView view = DebugView::None;
         bool showVoxelGrid = false;

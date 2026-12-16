@@ -2,6 +2,7 @@
 // Created by SyperOlao on 15.12.2026.
 //
 #pragma once
+#include "Enums.h"
 #include "d3dUtil.h"
 #include "ShaderBuffersData.h"
 #include <DirectXCollision.h>
@@ -15,18 +16,6 @@
 namespace Common {
     using EntityId = std::uint64_t;
     using MeshId = std::uint64_t;
-
-    enum class MeshLayout {
-        Triangles,
-        VoxelQuads,
-    };
-
-    enum class RenderLayer {
-        Opaque,
-        AlphaCutout,
-        Transparent,
-        Sky
-    };
 
     struct RenderableDesc {
         MeshId mesh = 0;

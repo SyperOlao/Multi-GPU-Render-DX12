@@ -65,6 +65,8 @@ add_library(VoxelGeometry STATIC
     src/Voxels/VoxelMesher.h
     src/Voxels/VoxelModelBuilder.cpp
     src/Voxels/VoxelModelBuilder.h
+        src/Voxels/VoxelRaycast.cpp
+        src/Voxels/VoxelRaycast.h
 )
 target_include_directories(VoxelGeometry PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(VoxelGeometry PUBLIC Common)
@@ -109,6 +111,7 @@ endfunction()
 
 add_sample(MGPU-Voxels "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>" VoxelResources)
 target_sources(MGPU-Voxels PRIVATE
+    src/Enums.h
     src/Controllers/Camera/VoxelCameraController.cpp
     src/Controllers/Camera/VoxelCameraController.h
     src/App/BuildDemoScene.cpp
