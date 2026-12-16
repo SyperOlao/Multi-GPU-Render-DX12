@@ -86,7 +86,7 @@ namespace Common {
                     if (pattern == ChunkPattern::Random) {
                         solid = (rng() & 1u) != 0;
                     } else if (pattern == ChunkPattern::Checkerboard) {
-                        solid = (x + y + x + z) % 2 == 0;
+                        solid = (x + y + z) % 2 == 0;
                     }
                     SetBlock(x, y, z, solid);
                 }

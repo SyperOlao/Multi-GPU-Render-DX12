@@ -50,6 +50,7 @@ namespace Common {
     }
 
     void SampleApp::OnResize() {
+        pickCamera_.reset();
         prepared_ = nullptr;
         if (!MainWindow || MainWindow->GetClientWidth() <= 0 || MainWindow->GetClientHeight() <= 0)
             return;
