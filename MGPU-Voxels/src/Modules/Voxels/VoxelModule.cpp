@@ -9,6 +9,7 @@
 #include "Transform.h"
 #include <random>
 #include <stdexcept>
+#include "Voxels/VoxelTerrain.h"
 
 #include "Voxels/VoxelRaycast.h"
 
@@ -17,7 +18,7 @@ namespace Common {
     }
 
     void VoxelModule::Attach(Scene &scene, VoxelAssets &assets) {
-        Fill(ChunkPattern::Full);
+        Fill(ChunkPattern::Terrain);
         world_.MarkAllDirty();
 
         for (const auto &pair: world_.Chunks()) {
@@ -72,6 +73,10 @@ namespace Common {
     }
 
     void VoxelModule::Fill(const ChunkPattern pattern) {
+        if (pattern == ChunkPattern::Terrain) {
+            Voxels::VoxelTerrain::Fill(world_);
+            return;
+        }
         std::mt19937 rng{42u};
         const auto lo = world_.MinCell();
         const auto hi = world_.EndCell();

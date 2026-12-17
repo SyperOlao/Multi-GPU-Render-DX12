@@ -36,7 +36,7 @@ namespace Common {
 
     private:
         void RebuildDirty(VoxelAssets& assets);
-        Voxels::VoxelWorld world_{{0, 0, 0}, {1, 0, 0}};
+        Voxels::VoxelWorld world_{{-1, 0, -1}, {0, 0, 0}};
         std::map<Voxels::ChunkCoord, ChunkRenderData> renderData_;
         MeshingMode mode_;
     };

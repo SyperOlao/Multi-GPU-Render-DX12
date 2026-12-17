@@ -21,5 +21,5 @@ namespace Common {
         SsaoVS, SsaoPS, SsaoBlurVS, SsaoBlurPS,
         QuadVS, QuadPS, VoxelGridVS, VoxelGridPS
     };
-    enum class ChunkPattern { Full, Random, Checkerboard };
+    enum class ChunkPattern { Full, Random, Checkerboard, Terrain  };
 }

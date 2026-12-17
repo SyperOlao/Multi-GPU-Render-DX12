@@ -213,6 +213,7 @@ namespace Common {
                         case VK_F5: voxels_->Fill(ChunkPattern::Full); break;
                         case VK_F6: voxels_->Fill(ChunkPattern::Random); break;
                         case VK_F7: voxels_->Fill(ChunkPattern::Checkerboard); break;
+                        case VK_F8: voxels_->Fill(ChunkPattern::Terrain); break;
                         default: break;
                     }
                 }
