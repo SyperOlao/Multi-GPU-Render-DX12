@@ -67,6 +67,10 @@ add_library(VoxelGeometry STATIC
     src/Voxels/VoxelModelBuilder.h
         src/Voxels/VoxelRaycast.cpp
         src/Voxels/VoxelRaycast.h
+        src/Voxels/ChunkCoord.h
+        src/Voxels/ChunkNeighbors.h
+        src/Voxels/VoxelWorld.cpp
+        src/Voxels/VoxelWorld.h
 )
 target_include_directories(VoxelGeometry PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(VoxelGeometry PUBLIC Common)

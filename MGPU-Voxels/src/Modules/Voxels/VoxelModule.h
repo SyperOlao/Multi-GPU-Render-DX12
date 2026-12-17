@@ -9,28 +9,37 @@
 #include "Enums.h"
 #include "Scene/ISceneModule.h"
 #include "Scene/RenderScene.h"
+#include "Voxels/ChunkCoord.h"
 #include "Voxels/VoxelChunk.h"
+#include "Voxels/VoxelWorld.h"
+
 namespace Common {
+    struct ChunkRenderData {
+        Voxels::ChunkCoord coord{};
+        EntityId entity = 0;
+        MeshId mesh = 0;
+    };
+
     class VoxelModule final : public ISceneModule {
     public:
         explicit VoxelModule(MeshingMode mode);
-        void Attach(Scene&, VoxelAssets&) override;
-        void Update(Scene&, VoxelAssets&, float) override;
-        void Detach(Scene&, VoxelAssets&) override;
+
+        void Attach(Scene &, VoxelAssets &) override;
+        void Update(Scene &, VoxelAssets &, float) override;
+        void Detach(Scene &, VoxelAssets &) override;
+
         void SetBlock(int x, int y, int z, bool solid);
         void SetMeshingMode(MeshingMode mode);
-
         void ToggleMeshingMode();
         void Fill(ChunkPattern pattern);
-        void EditAt(const Scene& scene, const CameraView& view,
+        void EditAt(const Scene &scene, const CameraView &view,
                     int x, int y, int width, int height, bool place);
+
     private:
-        void BuildMesh(VoxelAssets& assets);
-        Voxels::VoxelChunk chunk_;
+        void RebuildDirty(VoxelAssets& assets);
+        Voxels::VoxelWorld world_{{0, 0, 0}, {1, 0, 0}};
+        std::vector<ChunkRenderData> renderData_;
         MeshingMode mode_;
-        bool dirty_ = false;
-        EntityId entity_ = 0;
-        MeshId mesh_ = 0;
     };
 }
 

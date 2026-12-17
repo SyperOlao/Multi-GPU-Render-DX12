@@ -8,12 +8,13 @@
 #include <limits>
 
 namespace Voxels {
-
-    std::optional<VoxelHit> Raycast(
-        const VoxelChunk &chunk,
+    template<class Sample>
+    static std::optional<VoxelHit> TraceGrid(
+        const Cell begin, const Cell end, Sample solid,
         const DirectX::SimpleMath::Vector3 &origin,
         const DirectX::SimpleMath::Vector3 &direction) {
-        const int n = VoxelChunk::Size;
+        const int lo[3] = {begin.x, begin.y, begin.z};
+        const int hi[3] = {end.x, end.y, end.z};
         constexpr double inf = std::numeric_limits<double>::infinity();
         constexpr float borders = 0.5f;
         const double o[3] = {origin.x + borders, origin.y + borders, origin.z + borders};
@@ -21,33 +22,31 @@ namespace Voxels {
         if (d[0] == 0 && d[1] == 0 && d[2] == 0) {
             return std::nullopt;
         }
-
-        double enter = 0.0f;
-        double leave = inf;
+        double enter = 0.0, leave = inf;
         for (int a = 0; a < 3; ++a) {
-            if (d[a] == 0.0f) {
-                if (o[a] < 0.0f || o[a] >= n) {
+            if (d[a] == 0) {
+                if (o[a] < lo[a] || o[a] >= hi[a])
                     return std::nullopt;
-                }
                 continue;
             }
-            const double t0 = -o[a] / d[a];
-            const double t1 = (n - o[a]) / d[a];
+            const double t0 = (lo[a] - o[a]) / d[a];
+            const double t1 = (hi[a] - o[a]) / d[a];
             enter = std::max(enter, std::min(t0, t1));
             leave = std::min(leave, std::max(t0, t1));
-            if (enter >= leave) {
+            if (enter >= leave)
                 return std::nullopt;
-            }
         }
 
         int cell[3], step[3];
         double next[3], delta[3];
         for (int a = 0; a < 3; ++a) {
             const double p = o[a] + enter * d[a];
-            const int index = d[a] < 0 ? static_cast<int>(std::ceil(p)) - 1 : static_cast<int>(std::floor(p));
-            cell[a] = std::clamp(index, 0, n - 1);
+            const int index = d[a] < 0
+                                  ? static_cast<int>(std::ceil(p)) - 1
+                                  : static_cast<int>(std::floor(p));
+            cell[a] = std::clamp(index, lo[a], hi[a] - 1);
             step[a] = (d[a] > 0) - (d[a] < 0);
-            if (step[a] == 0.0f) {
+            if (step[a] == 0) {
                 next[a] = delta[a] = inf;
                 continue;
             }
@@ -55,23 +54,23 @@ namespace Voxels {
             next[a] = (boundary - o[a]) / d[a];
             delta[a] = 1.0 / std::abs(d[a]);
         }
-
         std::optional<Cell> previous;
         for (;;) {
             const Cell current{cell[0], cell[1], cell[2]};
-            if (chunk.IsSolid(current.x, current.y, current.z)) {
+            if (solid(current))
                 return VoxelHit{current, previous};
-            }
+
             const double t = std::min({next[0], next[1], next[2]});
             if (t >= leave)
                 return std::nullopt;
+
             int crossed = 0;
             const double tolerance = 1e-12 * std::max(1.0, std::abs(t));
             for (int a = 0; a < 3; ++a) {
                 if (next[a] > t + tolerance)
                     continue;
                 cell[a] += step[a];
-                if (cell[a] < 0 || cell[a] >= n)
+                if (cell[a] < lo[a] || cell[a] >= hi[a])
                     return std::nullopt;
                 next[a] += delta[a];
                 ++crossed;
@@ -81,5 +80,22 @@ namespace Voxels {
             else
                 previous.reset();
         }
+    }
+
+    std::optional<VoxelHit> Raycast(const VoxelWorld &world,
+                                    const DirectX::SimpleMath::Vector3 &origin,
+                                    const DirectX::SimpleMath::Vector3 &direction) {
+        return TraceGrid(world.MinCell(), world.EndCell(),
+                         [&](Cell p) { return world.IsSolid(p); }, origin, direction);
+    }
+
+    std::optional<VoxelHit> Raycast(
+        const VoxelChunk &chunk,
+        const DirectX::SimpleMath::Vector3 &origin,
+        const DirectX::SimpleMath::Vector3 &direction) {
+        constexpr int n = VoxelChunk::Size;
+        return TraceGrid({0, 0, 0}, {n, n, n},
+                         [&](Cell p) { return chunk.IsSolid(p.x, p.y, p.z); },
+                         origin, direction);
     }
 }

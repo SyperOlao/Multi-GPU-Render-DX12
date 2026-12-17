@@ -7,11 +7,15 @@
 
 #include "VoxelChunk.h"
 #include "GeometryGenerator.h"
-#include "../../../Common/GeometryGenerator.h"
+#include "ChunkNeighbors.h"
 
 namespace Voxels {
     class VoxelMesher {
     public:
+        static GeometryGenerator::MeshData BuildCulling(const ChunkNeighbors& chunk);
+        static GeometryGenerator::MeshData BuildGreedyMeshing(const ChunkNeighbors& chunk);
+
+
         static GeometryGenerator::MeshData BuildCulling(
             const VoxelChunk &chunk);
 

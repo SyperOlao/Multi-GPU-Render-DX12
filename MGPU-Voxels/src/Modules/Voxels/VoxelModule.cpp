@@ -18,56 +18,52 @@ namespace Common {
 
     void VoxelModule::Attach(Scene &scene, VoxelAssets &assets) {
         Fill(ChunkPattern::Full);
-        SetBlock(Voxels::VoxelChunk::Size - 1, Voxels::VoxelChunk::Size - 1, 5, false);
+        world_.MarkAllDirty();
+        renderData_.reserve(world_.Chunks().size());
 
-        mesh_ = assets.CreateMeshSlot();
-        auto object = MakeSceneObject(ObjectKind::Chunk);
-        object->GetTransform()->SetEulerRotate({-0.5f, 0, 0});
-        entity_ = scene.AddObject(std::move(object));
-        scene.SetRenderable(entity_, {mesh_, assets.MaterialIndex(BuiltinMaterial::Seamless)});
-        BuildMesh(assets);
+        for (const auto& pair : world_.Chunks()) {
+            const auto c = pair.first;
+            const auto base = Voxels::FirstCell(c);
+            auto object = MakeSceneObject(ObjectKind::Chunk);
+            object->GetTransform()->SetPosition({
+                static_cast<float>(base.x),
+                static_cast<float>(base.y),
+                static_cast<float>(base.z)
+            });
+
+            renderData_.push_back({c});
+            auto& item = renderData_.back();
+            item.mesh = assets.CreateMeshSlot();
+            item.entity = scene.AddObject(std::move(object));
+            scene.SetRenderable(item.entity, {
+                item.mesh, assets.MaterialIndex(BuiltinMaterial::Seamless)
+            });
+        }
+        RebuildDirty(assets);
     }
 
     void VoxelModule::SetBlock(const int x, const int y, const int z, const bool solid) {
-        constexpr int size = Voxels::VoxelChunk::Size;
-        if (x < 0 || y < 0 || z < 0 || x >= size || y >= size || z >= size)
-            throw std::out_of_range("Voxel coordinates");
-        if (chunk_.IsSolid(x, y, z) == solid)
-            return;
-        chunk_.SetSolid(x, y, z, solid);
-        dirty_ = true;
+        world_.SetBlock({x,y,z}, solid);
     }
 
     void VoxelModule::SetMeshingMode(const MeshingMode mode) {
         if (mode_ == mode)
             return;
         mode_ = mode;
-        dirty_ = true;
+        world_.MarkAllDirty();
     }
 
-    void VoxelModule::BuildMesh(VoxelAssets &assets) {
-        auto data = mode_ == MeshingMode::Greedy
-                        ? Voxels::VoxelMesher::BuildGreedyMeshing(chunk_)
-                        : Voxels::VoxelMesher::BuildCulling(chunk_);
-        const std::string mode = mode_ == MeshingMode::Greedy ? "Greedy" : "Culling";
-        const auto message = "[Voxels] " + mode + "  quads=" +
-                             std::to_string(data.Indices32.size() / 6) + "\n";
-        OutputDebugStringA(message.c_str());
-
-        assets.QueueMesh(mesh_, std::move(data), MeshLayout::VoxelQuads);
-        dirty_ = false;
-    }
 
     void VoxelModule::Update(Scene &, VoxelAssets &assets, float) {
-        if (dirty_)
-            BuildMesh(assets);
+        RebuildDirty(assets);
     }
 
     void VoxelModule::Detach(Scene &scene, VoxelAssets &assets) {
-        scene.RemoveObject(entity_);
-        assets.RemoveMesh(mesh_);
-        entity_ = 0;
-        mesh_ = 0;
+        for (const auto& item : renderData_) {
+            if (item.entity) scene.RemoveObject(item.entity);
+            if (item.mesh) assets.RemoveMesh(item.mesh);
+        }
+        renderData_.clear();
     }
 
     void VoxelModule::ToggleMeshingMode() {
@@ -76,43 +72,62 @@ namespace Common {
                            : MeshingMode::Greedy);
     }
 
-    void VoxelModule::Fill(ChunkPattern pattern) {
-        constexpr int size = Voxels::VoxelChunk::Size;
+    void VoxelModule::Fill(const ChunkPattern pattern) {
         std::mt19937 rng{42u};
-        for (int x = 0; x < size; ++x) {
-            for (int y = 0; y < size; ++y) {
-                for (int z = 0; z < size; ++z) {
+        const auto lo = world_.MinCell();
+        const auto hi = world_.EndCell();
+        for (int x = lo.x; x < hi.x; ++x) {
+            for (int y = lo.y; y < hi.y; ++y) {
+                for (int z = lo.z; z < hi.z; ++z) {
                     bool solid = true;
-                    if (pattern == ChunkPattern::Random) {
+                    if (pattern == ChunkPattern::Random)
                         solid = (rng() & 1u) != 0;
-                    } else if (pattern == ChunkPattern::Checkerboard) {
+                    else if (pattern == ChunkPattern::Checkerboard)
                         solid = (x + y + z) % 2 == 0;
-                    }
                     SetBlock(x, y, z, solid);
                 }
             }
         }
     }
 
+    void VoxelModule::RebuildDirty(VoxelAssets& assets) {
+        for (const auto& item : renderData_) {
+            const auto c = item.coord;
+            if (!world_.Chunks().at(c).dirty)
+                continue;
+
+            const auto neighbors = world_.Neighbors(c);
+            auto data = mode_ == MeshingMode::Greedy
+                      ? Voxels::VoxelMesher::BuildGreedyMeshing(neighbors)
+                      : Voxels::VoxelMesher::BuildCulling(neighbors);
+
+            const auto quads = data.Indices32.size() / 6;
+            const std::string mode = mode_ == MeshingMode::Greedy ? "Greedy" : "Culling";
+            const auto line = "[Voxels] " + mode + " (" + std::to_string(c.x) + ","
+                            + std::to_string(c.y) + "," + std::to_string(c.z)
+                            + ") quads=" + std::to_string(quads) + "\n";
+            OutputDebugStringA(line.c_str());
+
+            assets.QueueMesh(item.mesh, std::move(data), MeshLayout::VoxelQuads);
+            world_.MarkMeshQueued(c);
+        }
+    }
     void VoxelModule::EditAt(const Scene &scene, const CameraView &view, int x, int y, int width, int height,
                              bool place) {
-        if (x < 0 || y < 0 || x >= width || y >= height) {
+        if (x < 0 || y < 0 || x >= width || y >= height)
             return;
-        }
-        const auto object = scene.FindObject(entity_);
-        if (!object) { return; }
-        const auto world = object->GetTransform()->GetWorldMatrix();
-        const auto unproject = [&](float depth) {
-            const auto pixel = DirectX::XMVectorSet(x + 0.5f, y + 0.5f, depth, 1.0f);
+        const auto unproject = [&](const float depth) {
+            const auto pixel = DirectX::XMVectorSet(static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f, depth, 1.0f);
             return DirectX::SimpleMath::Vector3(DirectX::XMVector3Unproject(
-            pixel, 0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height),
-                           0.0f, 1.0f, view.projection, view.view, world));
+                pixel, 0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height),
+                0.0f, 1.0f, view.projection, view.view, DirectX::XMMatrixIdentity()));
         };
         const auto origin = unproject(0.0f);
         const auto direction = unproject(0.5f) - origin;
-        const auto hit =  Voxels::Raycast(chunk_, origin, direction);
+        const auto hit = Voxels::Raycast(world_, origin, direction);
         if (!hit || (place && !hit->placement))
             return;
+
         const auto target = place ? *hit->placement : hit->block;
         SetBlock(target.x, target.y, target.z, place);
     }
