@@ -12,7 +12,7 @@ namespace Common {
 
     void CameraModule::Attach(Scene &scene, VoxelAssets &) {
         auto object = MakeSceneObject(ObjectKind::MainCamera);
-        object->GetTransform()->SetPosition({7.0f, 7.0f, 35.0f});
+        object->GetTransform()->SetPosition({15.0f, 7.0f, 40.0f});
         object->GetTransform()->SetEulerRotate({0, 0, 0});
         object->AddComponent(std::make_shared<VoxelCameraController>());
         object->AddComponent(std::make_shared<Camera>(aspectRatio_));

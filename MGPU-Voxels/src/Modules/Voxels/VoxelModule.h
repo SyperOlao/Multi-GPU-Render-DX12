@@ -15,7 +15,6 @@
 
 namespace Common {
     struct ChunkRenderData {
-        Voxels::ChunkCoord coord{};
         EntityId entity = 0;
         MeshId mesh = 0;
     };
@@ -38,7 +37,7 @@ namespace Common {
     private:
         void RebuildDirty(VoxelAssets& assets);
         Voxels::VoxelWorld world_{{0, 0, 0}, {1, 0, 0}};
-        std::vector<ChunkRenderData> renderData_;
+        std::map<Voxels::ChunkCoord, ChunkRenderData> renderData_;
         MeshingMode mode_;
     };
 }

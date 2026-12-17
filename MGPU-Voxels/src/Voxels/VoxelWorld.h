@@ -5,13 +5,15 @@
 #include "ChunkCoord.h"
 #include "ChunkNeighbors.h"
 #include <map>
+#include <optional>
+#include <queue>
 #ifndef MGPU_VOXELS_VOXELWORLD_H
 #define MGPU_VOXELS_VOXELWORLD_H
 
 namespace Voxels {
     struct ChunkState {
         VoxelChunk blocks;
-        bool dirty = true;
+        bool dirty = false;
     };
 
     class VoxelWorld {
@@ -26,12 +28,13 @@ namespace Voxels {
 
         bool SetBlock(Cell global, bool solid);
 
-        ChunkNeighbors Neighbors(ChunkCoord c) const;
+        [[nodiscard]] ChunkNeighbors Neighbors(ChunkCoord c) const;
 
         [[nodiscard]] const std::map<ChunkCoord, ChunkState> &Chunks() const { return chunks_; }
 
         void MarkAllDirty();
-
+        [[nodiscard]] std::optional<ChunkCoord> NextDirty() const;
+        [[nodiscard]] std::size_t DirtyCount() const { return dirty_.size(); }
         void MarkMeshQueued(ChunkCoord c);
 
     private:
@@ -41,6 +44,7 @@ namespace Voxels {
 
         ChunkCoord first_, last_;
         std::map<ChunkCoord, ChunkState> chunks_;
+        std::queue<ChunkCoord> dirty_;
     };
 }
 

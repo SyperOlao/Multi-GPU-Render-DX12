@@ -13,15 +13,14 @@
 #include "Voxels/VoxelRaycast.h"
 
 namespace Common {
-    VoxelModule::VoxelModule(MeshingMode mode) : mode_(mode) {
+    VoxelModule::VoxelModule(const MeshingMode mode) : mode_(mode) {
     }
 
     void VoxelModule::Attach(Scene &scene, VoxelAssets &assets) {
         Fill(ChunkPattern::Full);
         world_.MarkAllDirty();
-        renderData_.reserve(world_.Chunks().size());
 
-        for (const auto& pair : world_.Chunks()) {
+        for (const auto &pair: world_.Chunks()) {
             const auto c = pair.first;
             const auto base = Voxels::FirstCell(c);
             auto object = MakeSceneObject(ObjectKind::Chunk);
@@ -31,19 +30,18 @@ namespace Common {
                 static_cast<float>(base.z)
             });
 
-            renderData_.push_back({c});
-            auto& item = renderData_.back();
+            auto& item = renderData_.try_emplace(c).first->second;
             item.mesh = assets.CreateMeshSlot();
             item.entity = scene.AddObject(std::move(object));
             scene.SetRenderable(item.entity, {
-                item.mesh, assets.MaterialIndex(BuiltinMaterial::Seamless)
-            });
+                                    item.mesh, assets.MaterialIndex(BuiltinMaterial::Seamless)
+                                });
         }
         RebuildDirty(assets);
     }
 
     void VoxelModule::SetBlock(const int x, const int y, const int z, const bool solid) {
-        world_.SetBlock({x,y,z}, solid);
+        world_.SetBlock({x, y, z}, solid);
     }
 
     void VoxelModule::SetMeshingMode(const MeshingMode mode) {
@@ -59,7 +57,8 @@ namespace Common {
     }
 
     void VoxelModule::Detach(Scene &scene, VoxelAssets &assets) {
-        for (const auto& item : renderData_) {
+        for (const auto &pair: renderData_) {
+            const auto &item = pair.second;
             if (item.entity) scene.RemoveObject(item.entity);
             if (item.mesh) assets.RemoveMesh(item.mesh);
         }
@@ -76,8 +75,8 @@ namespace Common {
         std::mt19937 rng{42u};
         const auto lo = world_.MinCell();
         const auto hi = world_.EndCell();
-        for (int x = lo.x; x < hi.x; ++x) {
-            for (int y = lo.y; y < hi.y; ++y) {
+        for (int x = lo.x; x < hi.x; ++x)
+            for (int y = lo.y; y < hi.y; ++y)
                 for (int z = lo.z; z < hi.z; ++z) {
                     bool solid = true;
                     if (pattern == ChunkPattern::Random)
@@ -86,16 +85,12 @@ namespace Common {
                         solid = (x + y + z) % 2 == 0;
                     SetBlock(x, y, z, solid);
                 }
-            }
-        }
     }
 
-    void VoxelModule::RebuildDirty(VoxelAssets& assets) {
-        for (const auto& item : renderData_) {
-            const auto c = item.coord;
-            if (!world_.Chunks().at(c).dirty)
-                continue;
-
+    void VoxelModule::RebuildDirty(VoxelAssets &assets) {
+        while (const auto next = world_.NextDirty()) {
+            const auto c = *next;
+            const auto& item = renderData_.at(c);
             const auto neighbors = world_.Neighbors(c);
             auto data = mode_ == MeshingMode::Greedy
                       ? Voxels::VoxelMesher::BuildGreedyMeshing(neighbors)
@@ -112,13 +107,15 @@ namespace Common {
             world_.MarkMeshQueued(c);
         }
     }
-    void VoxelModule::EditAt(const Scene &scene, const CameraView &view, int x, int y, int width, int height,
-                             bool place) {
+
+    void VoxelModule::EditAt(const Scene &scene, const CameraView &view, const int x, const int y, const int width,
+                             const int height,
+                             const bool place) {
         if (x < 0 || y < 0 || x >= width || y >= height)
             return;
         const auto unproject = [&](const float depth) {
             const auto pixel = DirectX::XMVectorSet(static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f, depth, 1.0f);
-            return DirectX::SimpleMath::Vector3(DirectX::XMVector3Unproject(
+            return Vector3(DirectX::XMVector3Unproject(
                 pixel, 0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height),
                 0.0f, 1.0f, view.projection, view.view, DirectX::XMMatrixIdentity()));
         };

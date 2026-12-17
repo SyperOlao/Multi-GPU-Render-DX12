@@ -14,7 +14,9 @@ namespace Voxels {
         for (int x = first.x; x <= last.x; ++x) {
             for (int y = first.y; y <= last.y; ++y) {
                 for (int z = first.z; z <= last.z; ++z) {
+                    const ChunkCoord c{x, y, z};
                     chunks_.try_emplace(ChunkCoord{x, y, z});
+                    MarkDirty(c);
                 }
             }
         }
@@ -40,24 +42,26 @@ namespace Voxels {
     }
 
     void VoxelWorld::MarkDirty(const ChunkCoord c) {
-        if (const auto it = chunks_.find(c); it != chunks_.end()) {
-            it->second.dirty = true;
-        }
+        const auto it = chunks_.find(c);
+        if (it == chunks_.end() || it->second.dirty) { return; }
+
+        dirty_.push(c);
+        it->second.dirty = true;
     }
 
-    bool VoxelWorld::SetBlock(Cell global, bool solid) {
+    bool VoxelWorld::SetBlock(const Cell global, const bool solid) {
         const auto [c, p] = Locate(global);
-        auto it = chunks_.find(c);
+        const auto it = chunks_.find(c);
         if (it == chunks_.end()) {
             return false;
         }
 
-        auto &state = it->second;
-        if (state.blocks.IsSolid(p.x, p.y, p.z) == solid) {
+        auto &blocks = it->second.blocks;
+        if (blocks.IsSolid(p.x, p.y, p.z) == solid)
             return false;
-        }
-        state.blocks.SetSolid(p.x, p.y, p.z, solid);
-        state.dirty = true;
+
+        blocks.SetSolid(p.x, p.y, p.z, solid);
+        MarkDirty(c);
 
         constexpr int edge = VoxelChunk::Size - 1;
         if (p.x == 0) MarkDirty({c.x - 1, c.y, c.z});
@@ -69,7 +73,7 @@ namespace Voxels {
         return true;
     }
 
-    ChunkNeighbors VoxelWorld::Neighbors(ChunkCoord c) const {
+    ChunkNeighbors VoxelWorld::Neighbors(const ChunkCoord c) const {
         ChunkNeighbors result{chunks_.at(c).blocks};
         result.minusX = Find({c.x - 1, c.y, c.z});
         result.plusX = Find({c.x + 1, c.y, c.z});
@@ -81,11 +85,24 @@ namespace Voxels {
     }
 
     void VoxelWorld::MarkAllDirty() {
-        for (auto &pair: chunks_)
-            pair.second.dirty = true;
+        for (const auto &pair: chunks_) {
+            MarkDirty(pair.first);
+        }
     }
 
-    void VoxelWorld::MarkMeshQueued(ChunkCoord c) {
+    void VoxelWorld::MarkMeshQueued(const ChunkCoord c) {
+        const auto head = NextDirty();
+        if (!head || head->x != c.x || head->y != c.y || head->z != c.z)
+            throw std::logic_error("Expected the first dirty chunk");
+
         chunks_.at(c).dirty = false;
+        dirty_.pop();
     }
+    std::optional<ChunkCoord> VoxelWorld::NextDirty() const {
+        if (dirty_.empty()) {
+            return std::nullopt;
+        }
+        return dirty_.front();
+    }
+
 }
