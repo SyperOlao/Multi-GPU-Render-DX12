@@ -22,8 +22,8 @@ namespace {
         return {q, r};
     }
 
-    int NodeHeight(const int ix, const int iz, const std::uint32_t speed) {
-        std::uint32_t h = speed;
+    int NodeHeight(const int ix, const int iz, const std::uint32_t seed) {
+        std::uint32_t h = seed;
         h ^= static_cast<std::uint32_t>(ix) * 0x9e3779b9u;
         h ^= static_cast<std::uint32_t>(iz) * 0x85ebca6bu;
         h ^= h >> 16;
@@ -55,6 +55,7 @@ namespace Voxels {
     void VoxelTerrain::FillChunk(VoxelWorld &world, ChunkCoord c, std::uint32_t seed) {
         constexpr int n = VoxelChunk::Size;
         const auto base = FirstCell(c);
+        VoxelChunk::Cells cells{};
         for (int lx = 0; lx < n; ++lx) {
             const int x = base.x + lx;
             for (int lz = 0; lz < n; ++lz) {
@@ -62,11 +63,19 @@ namespace Voxels {
                 const int height = Height(x, z, seed);
                 for (int ly = 0; ly < n; ++ly) {
                     const int y = base.y + ly;
-                    world.SetBlock({x, y, z}, y >= 0 && y < height);
+                    BlockType type = BlockType::Air;
+                    if (y >= 0 && y < height) {
+                        const int depth = height - 1 - y;
+                        type = depth == 0 ? BlockType::Grass
+                             : depth <= 2 ? BlockType::Dirt : BlockType::Stone;
+                    }
+                    cells[(lx * n + ly) * n + lz] = type;
                 }
             }
         }
+        world.Replace(c, VoxelChunk::Pack(cells));
     }
+
     void VoxelTerrain::Fill(VoxelWorld& world, std::uint32_t seed) {
         for (const auto& pair : world.Chunks())
             FillChunk(world, pair.first, seed);

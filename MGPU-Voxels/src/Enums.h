@@ -19,7 +19,8 @@ namespace Common {
         TreeSpriteVS, TreeSpriteGS, TreeSpritePS,
         DrawNormalsVS, DrawNormalsPS, DrawNormalsAlphaDropPS,
         SsaoVS, SsaoPS, SsaoBlurVS, SsaoBlurPS,
-        QuadVS, QuadPS, VoxelGridVS, VoxelGridPS
+        QuadVS, QuadPS, VoxelVS, VoxelPS, VoxelGridVS, VoxelGridPS,
+        IndirectVS, IndirectGridVS, IndirectShadowVS, IndirectNormalsVS
     };
     enum class ChunkPattern { Full, Random, Checkerboard, Terrain  };
 }

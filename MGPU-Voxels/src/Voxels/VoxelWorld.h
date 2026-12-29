@@ -5,8 +5,10 @@
 #include "ChunkCoord.h"
 #include "ChunkNeighbors.h"
 #include <map>
+#include <chrono>
 #include <optional>
 #include <queue>
+#include <vector>
 #ifndef MGPU_VOXELS_VOXELWORLD_H
 #define MGPU_VOXELS_VOXELWORLD_H
 
@@ -14,6 +16,8 @@ namespace Voxels {
     struct ChunkState {
         VoxelChunk blocks;
         bool dirty = false;
+        std::chrono::steady_clock::time_point dirtySince{};
+        std::uint64_t revision = 0;
     };
 
     class VoxelWorld {
@@ -24,15 +28,25 @@ namespace Voxels {
 
         [[nodiscard]] Cell EndCell() const;
 
-        [[nodiscard]] bool IsSolid(Cell global) const;
+        [[nodiscard]] BlockType GetBlock(Cell global) const;
 
-        bool SetBlock(Cell global, bool solid);
+        [[nodiscard]] bool IsSolid(Cell global) const { return GetBlock(global) != BlockType::Air; }
+
+        bool SetBlock(Cell global, BlockType type);
+        bool SetBlock(Cell global, bool solid) {
+            return SetBlock(global, solid ? BlockType::Grass : BlockType::Air);
+        }
 
         [[nodiscard]] ChunkNeighbors Neighbors(ChunkCoord c) const;
 
         [[nodiscard]] const std::map<ChunkCoord, ChunkState> &Chunks() const { return chunks_; }
 
+        // Leave unchanged chunks resident. Return empty new chunks for the generator.
+        std::vector<ChunkCoord> Resize(ChunkCoord first, ChunkCoord last);
+        void Replace(ChunkCoord c, VoxelChunk blocks);
+        [[nodiscard]] std::uint64_t Revision(ChunkCoord c) const;
         void MarkAllDirty();
+        void TrackDirtyTime(bool enabled) { trackDirtyTime_ = enabled; }
         [[nodiscard]] std::optional<ChunkCoord> NextDirty() const;
         [[nodiscard]] std::size_t DirtyCount() const { return dirty_.size(); }
         void MarkMeshQueued(ChunkCoord c);
@@ -41,10 +55,13 @@ namespace Voxels {
         [[nodiscard]] const VoxelChunk *Find(ChunkCoord c) const;
 
         void MarkDirty(ChunkCoord c);
+        void MarkNeighbors(ChunkCoord c);
+        std::uint64_t revision_ = 0;
 
         ChunkCoord first_, last_;
         std::map<ChunkCoord, ChunkState> chunks_;
         std::queue<ChunkCoord> dirty_;
+        bool trackDirtyTime_ = false;
     };
 }
 

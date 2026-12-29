@@ -6,7 +6,9 @@
 #include "Window.h"
 
 namespace Common {
-    SampleApp::SampleApp(HINSTANCE instance) : D3DApp(instance) {
+    SampleApp::SampleApp(HINSTANCE instance, VoxelOptions options)
+        : D3DApp(instance), options_(options) {
+        mainWindowCaption = L"MGPU-Voxels";
     }
 
     SampleApp::~SampleApp() {
@@ -14,6 +16,7 @@ namespace Common {
         voxels_ = nullptr;
         if (graphics_)
             D3DApp::Flush();
+        profiler_.reset();
         camera.reset();
         if (assets_)
             modules_.DetachAll(scene_, *assets_);
@@ -24,13 +27,17 @@ namespace Common {
             return false;
         auto device = GDeviceFactory::GetDevice();
         graphics_ = device->GetCommandQueue(GQueueType::Graphics);
+        if (options_.benchmarkRadius)
+            benchmark_ = std::make_unique<VoxelBenchmark>(options_.benchmarkRadius, graphics_->GetD3D12CommandQueue().Get());
         assets_ = std::make_unique<VoxelAssets>(device);
         assets_->LoadStartupTextures();
 
         auto cmd = graphics_->GetCommandList();
         assets_->RecordStartupModels(cmd);
         renderer_.Initialize(device, cmd, *MainWindow, *assets_);
-        voxels_ = &BuildDemoScene(modules_, AspectRatio());
+        voxels_ = &BuildDemoScene(modules_, AspectRatio(), benchmark_ ? options_.benchmarkRadius : 1);
+        voxels_->SetMeshingMode(options_.mode);
+        if (options_.gpu) voxels_->ToggleGpuMeshing();
         modules_.AttachAll(scene_, *assets_);
         camera = scene_.ActiveCamera();
         auto uploads = assets_->RecordUploads(cmd);
@@ -40,6 +47,13 @@ namespace Common {
         assets_->PublishCompletedUploads(*graphics_);
         assets_->FinishStartup();
         frames_.Initialize(device, assets_->MaterialCapacity());
+#ifdef VOXEL_PROFILER
+        if (!benchmark_) {
+            voxels_->TakeTimings(); // Exclude the startup load.
+            profiler_ = Profiling::CreateProfiler(graphics_->GetD3D12CommandQueue().Get(), graphics_->GetFence().Get(),
+                                                  globalCountFrameResources, GetSRGBFormat(BackBufferFormat));
+        }
+#endif
         ready_ = true;
         return true;
     }
@@ -49,7 +63,20 @@ namespace Common {
                MainWindow->GetClientHeight() > 0;
     }
 
+    void SampleApp::CalculateFrameStats() {
+        ++frameCount;
+        const float elapsed = timer.TotalTime() - timeElapsed;
+        if (elapsed < 1.0f) return;
+        const auto fps = static_cast<float>(frameCount) / elapsed;
+        MainWindow->SetWindowTitle(mainWindowCaption + L"    " + AnsiToWString(voxels_->MesherName()) +
+                                   L"    fps: " + std::to_wstring(fps) +
+                                   L"    mspf: " + std::to_wstring(1000.0f / fps));
+        frameCount = 0;
+        timeElapsed = timer.TotalTime();
+    }
+
     void SampleApp::OnResize() {
+        if (profiler_) profiler_->ResetClock();
         pickCamera_.reset();
         prepared_ = nullptr;
         if (!MainWindow || MainWindow->GetClientWidth() <= 0 || MainWindow->GetClientHeight() <= 0)
@@ -64,18 +91,28 @@ namespace Common {
 
     void SampleApp::Update(const GameTimer &timer) {
         prepared_ = nullptr;
-        if (!CanRender())
+        if (!CanRender()) {
+            if (profiler_) profiler_->ResetClock();
             return;
-        assets_->PublishCompletedUploads(*graphics_);
-        modules_.UpdateAll(scene_, *assets_, timer.DeltaTime());
+        }
+        auto* metrics = profiler_ ? profiler_->BeginFrame() : nullptr;
+        assets_->BeginMetrics(metrics);
+        voxels_->BeginMetrics(metrics);
+        if (benchmark_) benchmark_->Begin(*voxels_);
+        modules_.UpdateAll(scene_, *assets_, benchmark_ ? 0.0f : timer.DeltaTime());
         scene_.UpdateObjects();
         camera = scene_.ActiveCamera();
         if (!camera) {
             pickCamera_.reset();
             return;
         }
-        const auto snapshot = scene_.BuildRenderScene();
+        auto snapshot = scene_.BuildRenderScene();
+        if (benchmark_) benchmark_->SetCamera(*snapshot.camera);
+        if (profiler_) profiler_->BeforeAcquire();
         auto &frame = frames_.Acquire(*graphics_);
+        if (profiler_) profiler_->AfterAcquire();
+        // Acquire can wait for a fence that also completes a mesh upload.
+        assets_->PublishCompletedUploads(*graphics_);
         renderer_.PrepareFrame(frame, snapshot, *assets_, timer, debug_);
         pickCamera_ = snapshot.camera;
         prepared_ = &frame;
@@ -87,16 +124,52 @@ namespace Common {
             return;
         }
         auto cmd = graphics_->GetCommandList();
+        // Workers run during frame acquisition and scene preparation. Collect once per frame.
+        voxels_->CollectMeshes(*assets_);
+        auto* probe = profiler_ ? profiler_->BeginCommands(cmd->GetGraphicsCommandList().Get(),
+            MainWindow->GetClientWidth(), MainWindow->GetClientHeight()) : nullptr;
+        if (benchmark_) probe = benchmark_->BeginCommands(cmd->GetGraphicsCommandList().Get());
+        const auto uploadStart = std::chrono::steady_clock::now();
         auto uploads = assets_->RecordUploads(cmd);
-        renderer_.RecordFrame(cmd, *prepared_, *assets_, *MainWindow, debug_);
+        const std::chrono::duration<double, std::milli> uploadTime =
+            std::chrono::steady_clock::now() - uploadStart;
+        std::size_t bytes = 0;
+        for (const auto& upload : uploads)
+            bytes += upload.bytes;
+        renderer_.RecordFrame(cmd, *prepared_, *assets_, *MainWindow, debug_, probe);
         const auto fence = graphics_->ExecuteCommandList(cmd);
         frames_.MarkSubmitted(*prepared_, fence);
+        if (benchmark_) benchmark_->Submitted();
         assets_->MarkSubmitted(std::move(uploads), fence);
-        prepared_ = nullptr;
+        if (profiler_) voxels_->SampleQueues();
+        if (profiler_) profiler_->BeforePresent();
         MainWindow->Present();
+        if (profiler_) {
+            const auto stats = voxels_->TakeTimings();
+            profiler_->EndFrame(fence, {stats.generationMs, stats.meshMs, uploadTime.count(), bytes,
+                                        prepared_->mainQuads, stats.rebuilt, prepared_->mainChunks, prepared_->voxelDraws});
+        }
+        if (benchmark_ && benchmark_->End(*voxels_, assets_->Idle() && voxels_->Idle(), *prepared_,
+                                           uploadTime.count(), bytes)) {
+            graphics_->WaitForFenceValue(fence);
+            benchmark_->Save(MainWindow->GetClientWidth(), MainWindow->GetClientHeight(), voxels_->MesherName());
+            PostMessageW(MainWindow->GetWindowHandle(), WM_CLOSE, 0, 0);
+        }
+        prepared_ = nullptr;
     }
 
     LRESULT SampleApp::MsgProc(const HWND hwnd, const UINT msg, const WPARAM wParam, const LPARAM lParam) {
+        // Windows normally delivers F10 as a system key. Leave Alt shortcuts alone.
+        if (profiler_ && (wParam == VK_F11 || wParam == VK_F10) && !(lParam & (1 << 29))) {
+            if (msg == WM_KEYUP || msg == WM_SYSKEYUP) return 0;
+            if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
+                if (!(lParam & (1 << 30))) {
+                    if (wParam == VK_F11) profiler_->ToggleOverlay();
+                    else profiler_->ToggleRecording();
+                }
+                return 0;
+            }
+        }
         switch (msg) {
             case WM_INPUT: {
                 UINT dataSize = 0;
@@ -136,7 +209,7 @@ namespace Common {
                 else
                     mouse.OnLeftPressed(x, y);
 
-                if (CanRender() && voxels_ && pickCamera_) {
+                if (!benchmark_ && CanRender() && voxels_ && pickCamera_) {
                     voxels_->EditAt(
                         scene_,
                         *pickCamera_,
@@ -200,6 +273,7 @@ namespace Common {
             }
             case WM_KEYDOWN: {
                 const auto key = static_cast<unsigned char>(wParam);
+                if (benchmark_) return 0;
                 const bool repeat = (lParam & 0x40000000) != 0;
                 if (!repeat || keyboard.IsKeysAutoRepeat())
                     keyboard.OnKeyPressed(key);
@@ -209,11 +283,16 @@ namespace Common {
                     debug_.showVoxelGrid = !debug_.showVoxelGrid;
                 if (!repeat && ready_ && voxels_) {
                     switch (key) {
+                        case '1': voxels_->SelectBlock(Voxels::BlockType::Grass); break;
+                        case '2': voxels_->SelectBlock(Voxels::BlockType::Dirt); break;
+                        case '3': voxels_->SelectBlock(Voxels::BlockType::Stone); break;
+                        case 'G': voxels_->ToggleGpuMeshing(); break;
                         case VK_F4: voxels_->ToggleMeshingMode(); break;
                         case VK_F5: voxels_->Fill(ChunkPattern::Full); break;
                         case VK_F6: voxels_->Fill(ChunkPattern::Random); break;
                         case VK_F7: voxels_->Fill(ChunkPattern::Checkerboard); break;
                         case VK_F8: voxels_->Fill(ChunkPattern::Terrain); break;
+                        case VK_F9: voxels_->ToggleStreaming(); break;
                         default: break;
                     }
                 }

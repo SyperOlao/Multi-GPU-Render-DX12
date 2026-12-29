@@ -7,6 +7,9 @@ if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
 endif()
 
 get_filename_component(repo "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
+set(VOXEL_ENGINE_ROOT "${repo}" CACHE PATH "Root of the shared DX12 engine and packages")
+set(repo "${VOXEL_ENGINE_ROOT}")
+option(VOXEL_PROFILER "Build the optional in-game CPU / GPU profiler" ON)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 add_compile_definitions(UNICODE _UNICODE NOMINMAX)
@@ -59,6 +62,11 @@ target_link_libraries(Graphics PUBLIC Allocator Utils)
 target_link_libraries(Common PUBLIC Graphics)
 
 add_library(VoxelGeometry STATIC
+    src/Rendering/GpuMesher.cpp
+    src/Rendering/GpuMesher.h
+    src/Voxels/MeshScheduler.cpp
+    src/Voxels/MeshScheduler.h
+    src/Voxels/TerrainStream.h
     src/Voxels/VoxelChunk.cpp
     src/Voxels/VoxelChunk.h
     src/Voxels/VoxelMesher.cpp
@@ -76,6 +84,20 @@ add_library(VoxelGeometry STATIC
 )
 target_include_directories(VoxelGeometry PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(VoxelGeometry PUBLIC Common)
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(VoxelTests tests/VoxelTests.cpp)
+    target_link_libraries(VoxelTests PRIVATE VoxelGeometry)
+    add_executable(VoxelGpuTests tests/GpuMesherTests.cpp)
+    target_link_libraries(VoxelGpuTests PRIVATE VoxelGeometry)
+    add_dependencies(VoxelTests VoxelGpuTests)
+    add_test(NAME VoxelGpuMeshing COMMAND VoxelGpuTests WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+    set_tests_properties(VoxelGpuMeshing PROPERTIES TIMEOUT 90)
+    foreach(suite IN ITEMS Palette World Meshing Binary Visibility Streaming Scheduler)
+        add_test(NAME Voxel${suite} COMMAND VoxelTests ${suite})
+    endforeach()
+endif()
 
 function(add_sample target source_dir runtime resource_target)
     add_executable(${target} WIN32
@@ -116,10 +138,17 @@ function(add_sample target source_dir runtime resource_target)
 endfunction()
 
 add_sample(MGPU-Voxels "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>" VoxelResources)
+if(VOXEL_PROFILER)
+    add_subdirectory(src/Profiling)
+    target_link_libraries(MGPU-Voxels PRIVATE VoxelProfiler)
+    target_compile_definitions(MGPU-Voxels PRIVATE VOXEL_PROFILER)
+endif()
 target_sources(MGPU-Voxels PRIVATE
     src/Enums.h
     src/Controllers/Camera/VoxelCameraController.cpp
     src/Controllers/Camera/VoxelCameraController.h
+    src/App/VoxelBenchmark.cpp
+    src/App/VoxelBenchmark.h
     src/App/BuildDemoScene.cpp
     src/App/BuildDemoScene.h
     src/Scene/Scene.cpp
@@ -141,6 +170,7 @@ target_sources(MGPU-Voxels PRIVATE
     src/Modules/Demo/FloorModule.h
     src/Assets/VoxelAssets.cpp
     src/Assets/VoxelAssets.h
+    src/Rendering/ChunkVisibility.h
     src/Rendering/VoxelRenderer.cpp
     src/Rendering/VoxelRenderer.h
     src/Rendering/VoxelPipelines.cpp

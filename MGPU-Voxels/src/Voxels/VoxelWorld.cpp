@@ -6,20 +6,64 @@
 #include <stdexcept>
 
 namespace Voxels {
-    VoxelWorld::VoxelWorld(const ChunkCoord first, const ChunkCoord last) : first_(first), last_(last) {
-        if (first.x > last.x || first.y > last.y || first.z > last.z) {
-            throw std::invalid_argument("Invalid chunk range");
-        }
+    VoxelWorld::VoxelWorld(ChunkCoord first, ChunkCoord last) {
+        Resize(first, last);
+    }
 
-        for (int x = first.x; x <= last.x; ++x) {
-            for (int y = first.y; y <= last.y; ++y) {
-                for (int z = first.z; z <= last.z; ++z) {
-                    const ChunkCoord c{x, y, z};
-                    chunks_.try_emplace(ChunkCoord{x, y, z});
-                    MarkDirty(c);
-                }
+    std::vector<ChunkCoord> VoxelWorld::Resize(ChunkCoord first, ChunkCoord last) {
+        if (first.x > last.x || first.y > last.y || first.z > last.z)
+            throw std::invalid_argument("Invalid chunk range");
+
+        first_ = first;
+        last_ = last;
+        for (auto it = chunks_.begin(); it != chunks_.end();) {
+            const auto c = it->first;
+            if (c.x < first.x || c.x > last.x || c.y < first.y || c.y > last.y ||
+                c.z < first.z || c.z > last.z) {
+                it = chunks_.erase(it);
+                MarkNeighbors(c);
+            } else {
+                ++it;
             }
         }
+        // Remove queued work for evicted chunks before a coordinate can be reused.
+        for (auto left = dirty_.size(); left > 0; --left) {
+            const auto c = dirty_.front();
+            dirty_.pop();
+            if (Find(c)) dirty_.push(c);
+        }
+        std::vector<ChunkCoord> added;
+        for (int x = first.x; x <= last.x; ++x)
+            for (int y = first.y; y <= last.y; ++y)
+                for (int z = first.z; z <= last.z; ++z) {
+                    const ChunkCoord c{x, y, z};
+                    if (!chunks_.try_emplace(c).second) continue;
+                    MarkDirty(c);
+                    added.push_back(c);
+                }
+        return added;
+    }
+
+    void VoxelWorld::MarkNeighbors(ChunkCoord c) {
+        MarkDirty({c.x-1,c.y,c.z});
+        MarkDirty({c.x+1,c.y,c.z});
+        MarkDirty({c.x,c.y-1,c.z});
+        MarkDirty({c.x,c.y+1,c.z});
+        MarkDirty({c.x,c.y,c.z-1});
+        MarkDirty({c.x,c.y,c.z+1});
+    }
+
+    void VoxelWorld::Replace(ChunkCoord c, VoxelChunk blocks) {
+        auto& current = chunks_.at(c).blocks;
+        if (current == blocks) return;
+        current = std::move(blocks);
+        MarkDirty(c);
+        MarkNeighbors(c);
+    }
+
+    std::uint64_t VoxelWorld::Revision(ChunkCoord c) const {
+        const auto it = chunks_.find(c);
+        return it == chunks_.end() ? 0 : it->second.revision;
     }
 
     Cell VoxelWorld::MinCell() const {
@@ -35,21 +79,27 @@ namespace Voxels {
         return it == chunks_.end() ? nullptr : &it->second.blocks;
     }
 
-    bool VoxelWorld::IsSolid(const Cell global) const {
+    BlockType VoxelWorld::GetBlock(const Cell global) const {
         const auto [c, p] = Locate(global);
         const auto *chunk = Find(c);
-        return chunk && chunk->IsSolid(p.x, p.y, p.z);
+        return chunk ? chunk->GetBlock(p.x, p.y, p.z) : BlockType::Air;
     }
 
     void VoxelWorld::MarkDirty(const ChunkCoord c) {
         const auto it = chunks_.find(c);
-        if (it == chunks_.end() || it->second.dirty) { return; }
+        if (it == chunks_.end()) return;
+        // A dirty neighbor also invalidates any running snapshot of this chunk.
+        it->second.revision = ++revision_;
+        if (it->second.dirty) return;
 
         dirty_.push(c);
         it->second.dirty = true;
+        // Coalesced changes share the first enqueue time until this revision is scheduled.
+        using Clock = std::chrono::steady_clock;
+        it->second.dirtySince = trackDirtyTime_ ? Clock::now() : Clock::time_point{};
     }
 
-    bool VoxelWorld::SetBlock(const Cell global, const bool solid) {
+    bool VoxelWorld::SetBlock(const Cell global, const BlockType type) {
         const auto [c, p] = Locate(global);
         const auto it = chunks_.find(c);
         if (it == chunks_.end()) {
@@ -57,11 +107,14 @@ namespace Voxels {
         }
 
         auto &blocks = it->second.blocks;
-        if (blocks.IsSolid(p.x, p.y, p.z) == solid)
+        const auto previous = blocks.GetBlock(p.x, p.y, p.z);
+        if (!blocks.SetBlock(p.x, p.y, p.z, type))
             return false;
 
-        blocks.SetSolid(p.x, p.y, p.z, solid);
         MarkDirty(c);
+        // Repainting an opaque block cannot expose or hide a neighbor's face.
+        if (previous != BlockType::Air && type != BlockType::Air)
+            return true;
 
         constexpr int edge = VoxelChunk::Size - 1;
         if (p.x == 0) MarkDirty({c.x - 1, c.y, c.z});

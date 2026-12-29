@@ -3,6 +3,7 @@
 #include "ShaderBuffersData.h"
 #include "DirectXBuffers.h"
 #include "Scene/RenderScene.h"
+#include "Rendering/GpuMesher.h"
 #include "GModel.h"
 #include <vector>
 
@@ -18,6 +19,8 @@ namespace Common {
         RenderLayer layer;
         bool castsShadow;
         bool writesNormals;
+        bool inView;
+        std::shared_ptr<const Voxels::IndirectMesh> indirect;
     };
 
     struct FrameResource
@@ -35,5 +38,8 @@ namespace Common {
         std::vector<DrawItem> draws;
         UINT64 fenceValue = 0;
         bool hasShadowLight = false;
+        unsigned mainChunks = 0;
+        unsigned voxelDraws = 0;
+        std::size_t mainQuads = 0;
     };
 }

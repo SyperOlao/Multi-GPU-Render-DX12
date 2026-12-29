@@ -5,6 +5,8 @@
 #include "VoxelPipelines.h"
 #include "GDevice.h"
 #include "SSAO.h"
+#include "ShaderBuffersData.h"
+#include <cstddef>
 #include "d3dx12.h"
 #include <array>
 
@@ -25,8 +27,12 @@ namespace Common {
         return *psos.at(mode);
     }
 
-    GraphicPSO &VoxelPipelines::VoxelGrid() const {
-        return *voxelGridPSO;
+    GraphicPSO &VoxelPipelines::VoxelSurface(bool grid) const {
+        return grid ? *voxelGridPSO : *voxelPSO;
+    }
+
+    GraphicPSO &VoxelPipelines::Indirect(RenderMode mode, bool grid) const {
+        return grid ? *indirectGridPSO : *indirectPSOs.at(mode);
     }
 
     void VoxelPipelines::BuildShadersAndInputLayout() {
@@ -68,7 +74,7 @@ namespace Common {
         shaders[ShaderId::SsaoVS] =
                 std::move(std::make_unique<GShader>(L"Shaders\\Ssao.hlsl", VertexShader, nullptr, "VS", "vs_5_1"));
         shaders[ShaderId::SsaoPS] =
-                std::move(std::make_unique<GShader>(L"Shaders\\Ssao.hlsl", PixelShader, nullptr, "PS", "ps_5_1"));
+                std::make_unique<GShader>(L"Shaders\\VoxelSsao.hlsl", PixelShader, nullptr, "VoxelSsaoPS", "ps_5_1");
 
         shaders[ShaderId::SsaoBlurVS] = std::move(
             std::make_unique<GShader>(L"Shaders\\SsaoBlur.hlsl", VertexShader, nullptr, "VS", "vs_5_1"));
@@ -79,10 +85,27 @@ namespace Common {
                 std::move(std::make_unique<GShader>(L"Shaders\\Quad.hlsl", VertexShader, nullptr, "VS", "vs_5_1"));
         shaders[ShaderId::QuadPS] =
                 std::move(std::make_unique<GShader>(L"Shaders\\Quad.hlsl", PixelShader, nullptr, "PS", "ps_5_1"));
+        constexpr D3D_SHADER_MACRO voxelDefines[] = {"VOXEL", "1", "FOG", "1", nullptr, nullptr};
+        shaders[ShaderId::VoxelVS] =
+                std::make_unique<GShader>(L"Shaders\\Default.hlsl", VertexShader, voxelDefines, "VS", "vs_5_1");
+        shaders[ShaderId::VoxelPS] =
+                std::make_unique<GShader>(L"Shaders\\Default.hlsl", PixelShader, voxelDefines, "PS", "ps_5_1");
         shaders[ShaderId::VoxelGridVS] =
-                std::make_unique<GShader>(L"Shaders\\Default.hlsl", VertexShader, nullptr, "GridVS", "vs_5_1");
+                std::make_unique<GShader>(L"Shaders\\Default.hlsl", VertexShader, voxelDefines, "GridVS", "vs_5_1");
         shaders[ShaderId::VoxelGridPS] =
-                std::make_unique<GShader>(L"Shaders\\Default.hlsl", PixelShader, nullptr, "GridPS", "ps_5_1");
+                std::make_unique<GShader>(L"Shaders\\Default.hlsl", PixelShader, voxelDefines, "GridPS", "ps_5_1");
+        static constexpr D3D_SHADER_MACRO mainVS[] = {{"VOXEL_MAIN", "1"}, {nullptr, nullptr}};
+        static constexpr D3D_SHADER_MACRO gridVS[] = {{"VOXEL_GRID", "1"}, {nullptr, nullptr}};
+        static constexpr D3D_SHADER_MACRO shadowVS[] = {{"VOXEL_SHADOW", "1"}, {nullptr, nullptr}};
+        static constexpr D3D_SHADER_MACRO normalsVS[] = {{"VOXEL_NORMALS", "1"}, {nullptr, nullptr}};
+        const auto indirectVS = [&](ShaderId id, const D3D_SHADER_MACRO* macros) {
+            shaders[id] = std::make_unique<GShader>(L"Shaders\\VoxelIndirect.hlsl", VertexShader, macros,
+                                                    "IndirectVS", "vs_5_1");
+        };
+        indirectVS(ShaderId::IndirectVS, mainVS);
+        indirectVS(ShaderId::IndirectGridVS, gridVS);
+        indirectVS(ShaderId::IndirectShadowVS, shadowVS);
+        indirectVS(ShaderId::IndirectNormalsVS, normalsVS);
         for (auto &&pair: shaders) {
             pair.second->LoadAndCompile();
         }
@@ -106,6 +129,13 @@ namespace Common {
             },
         };
 
+        // VoxelMesher stores one slice index instead of a tangent in the shared vertex stride.
+        voxelInputLayout = defaultInputLayout;
+        voxelInputLayout.back() = {
+            "TEXCOORD", 1, DXGI_FORMAT_R32_FLOAT, 0, offsetof(Vertex, TangentU),
+            D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0
+        };
+
         treeSpriteInputLayout = {
             {
                 "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, D3D12_APPEND_ALIGNED_ELEMENT,
@@ -121,11 +151,13 @@ namespace Common {
     void VoxelPipelines::BuildRootSignature(const UINT textureCount) {
         rootSignature = std::make_unique<GRootSignature>();
 
-        CD3DX12_DESCRIPTOR_RANGE texParam[4];
+        CD3DX12_DESCRIPTOR_RANGE texParam[5];
         texParam[0].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, StandardShaderSlot::SkyMap - 3, 0); // SkyMap
         texParam[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, StandardShaderSlot::ShadowMap - 3, 0); // ShadowMap
         texParam[2].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, StandardShaderSlot::AmbientMap - 3, 0); // SsaoMap
         texParam[3].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, textureCount, StandardShaderSlot::TexturesMap - 3, 0);
+
+        texParam[4].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 2); // Block textures, t0 space2
 
         rootSignature->AddConstantBufferParameter(0);
         rootSignature->AddConstantBufferParameter(1);
@@ -134,6 +166,8 @@ namespace Common {
         rootSignature->AddDescriptorParameter(&texParam[1], 1, D3D12_SHADER_VISIBILITY_PIXEL);
         rootSignature->AddDescriptorParameter(&texParam[2], 1, D3D12_SHADER_VISIBILITY_PIXEL);
         rootSignature->AddDescriptorParameter(&texParam[3], 1, D3D12_SHADER_VISIBILITY_PIXEL);
+        rootSignature->AddDescriptorParameter(&texParam[4], 1, D3D12_SHADER_VISIBILITY_PIXEL);
+        rootSignature->AddShaderResourceView(0, 3, D3D12_SHADER_VISIBILITY_VERTEX); // Packed quads
 
         rootSignature->Initialize(device_);
     }
@@ -217,7 +251,15 @@ namespace Common {
         depthStencilDesc = CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT);
         opaquePSO->SetDepthStencilState(depthStencilDesc);
 
-        auto gridDesc = opaquePSO->GetPsoDescription();
+        auto voxelDesc = opaquePSO->GetPsoDescription();
+        voxelDesc.InputLayout = {voxelInputLayout.data(), static_cast<UINT>(voxelInputLayout.size())};
+        voxelDesc.VS = shaders.at(ShaderId::VoxelVS)->GetShaderResource();
+        voxelDesc.PS = shaders.at(ShaderId::VoxelPS)->GetShaderResource();
+        voxelPSO = std::make_unique<GraphicPSO>();
+        voxelPSO->SetPsoDesc(voxelDesc);
+        voxelPSO->Initialize(device_);
+
+        auto gridDesc = voxelDesc;
         gridDesc.VS = shaders.at(ShaderId::VoxelGridVS)->GetShaderResource();
         gridDesc.PS = shaders.at(ShaderId::VoxelGridPS)->GetShaderResource();
         voxelGridPSO = std::make_unique<GraphicPSO>();
@@ -262,6 +304,22 @@ namespace Common {
         drawNormalsPso->SetSampleCount(1);
         drawNormalsPso->SetSampleQuality(0);
         drawNormalsPso->SetDSVFormat(DepthStencilFormat);
+
+        // Keep the existing pixel shaders, depth formats and shadow bias.
+        // Only vertex fetch differs between a CPU mesh and a GPU quad buffer.
+        const auto indirect = [&](const GraphicPSO& source, ShaderId vs) {
+            auto desc = source.GetPsoDescription();
+            desc.InputLayout = {nullptr, 0};
+            desc.VS = shaders.at(vs)->GetShaderResource();
+            auto pso = std::make_unique<GraphicPSO>();
+            pso->SetPsoDesc(desc);
+            pso->Initialize(device_);
+            return pso;
+        };
+        indirectPSOs[RenderMode::Opaque] = indirect(*voxelPSO, ShaderId::IndirectVS);
+        indirectGridPSO = indirect(*voxelGridPSO, ShaderId::IndirectGridVS);
+        indirectPSOs[RenderMode::ShadowMapOpaque] = indirect(*shadowMapPSO, ShaderId::IndirectShadowVS);
+        indirectPSOs[RenderMode::DrawNormalsOpaque] = indirect(*drawNormalsPso, ShaderId::IndirectNormalsVS);
 
         auto drawNormalsDropPso = std::make_unique<GraphicPSO>(RenderMode::DrawNormalsOpaqueDrop);
         drawNormalsDropPso->SetPsoDesc(drawNormalsPso->GetPsoDescription());

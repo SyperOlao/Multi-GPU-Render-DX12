@@ -12,6 +12,7 @@
 #define MGPU_VOXELS_VOXELRENDERER_H
 
 
+namespace Profiling { struct RenderProbe; }
 namespace Common {
     struct DebugOptions {
         DebugView view = DebugView::None;
@@ -28,7 +29,7 @@ namespace Common {
         void PrepareFrame(FrameResource& frame, const RenderScene& scene, VoxelAssets& assets,
                           const GameTimer& timer, const DebugOptions& debug);
         void RecordFrame(const Commands& cmd, FrameResource& frame, VoxelAssets& assets, Window& window,
-                         const DebugOptions& debug);
+                         const DebugOptions& debug, Profiling::RenderProbe* probe = nullptr);
 
     private:
         void PrepareObjects(FrameResource& frame, const RenderScene& scene, VoxelAssets& assets);
@@ -38,7 +39,7 @@ namespace Common {
         void DrawLayer(const Commands& cmd, FrameResource& frame, RenderLayer layer, RenderMode mode,
                        bool grid = false) const;
         void RecordShadow(const Commands& cmd, FrameResource& frame, VoxelAssets& assets) const;
-        void RecordNormalsAndSsao(const Commands& cmd, FrameResource& frame, VoxelAssets& assets) const;
+        void RecordNormals(const Commands& cmd, FrameResource& frame, VoxelAssets& assets) const;
         void RecordMain(const Commands& cmd, FrameResource& frame, VoxelAssets& assets,
                         const DebugOptions& debug);
         void RecordOutput(const Commands& cmd, Window& window);

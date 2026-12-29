@@ -3,12 +3,15 @@
 //
 #pragma once
 #include "Enums.h"
+#include "Profiling/FrameMetrics.h"
 #include "Scene/RenderScene.h"
+#include "Rendering/GpuMesher.h"
 #include "AssetsLoader.h"
 #include "GModel.h"
 #include "GDescriptor.h"
 #include "GCommandQueue.h"
 #include <deque>
+#include <functional>
 #include <unordered_map>
 #ifndef MGPU_VOXELS_VOXELASSETS_H
 #define MGPU_VOXELS_VOXELASSETS_H
@@ -21,11 +24,16 @@ namespace Common {
         struct ModelVersion {
             std::shared_ptr<GModel> model;
             MeshLayout layout = MeshLayout::Triangles;
+            std::size_t quads = 0;
+            std::shared_ptr<const Voxels::IndirectMesh> indirect;
+            Profiling::TimePoint dirtySince{};
         };
         struct Upload {
             MeshId id;
             std::uint64_t revision;
             ModelVersion version;
+            std::size_t bytes;
+            std::optional<Voxels::GpuBuild> build;
         };
         using Batch = std::vector<Upload>;
 
@@ -39,36 +47,52 @@ namespace Common {
         void CopyMaterialConstants(const FrameResource& frame);
         GDescriptor* Textures();
         UINT SkyIndex() const;
+        UINT BlockTextureIndex() const { return TextureCount(); }
 
         MeshId FindMesh(BuiltinMesh mesh) const;
         ModelVersion ResolveMesh(MeshId id) const;
+        void BeginMetrics(Profiling::FrameMetrics* metrics) { metrics_ = metrics; }
+        void ObserveMainDraw(MeshId id);
         MeshId CreateMeshSlot();
         void RemoveMesh(MeshId id);
-        void QueueMesh(MeshId id, GeometryGenerator::MeshData data, MeshLayout layout);
+        void QueueMesh(MeshId id, GeometryGenerator::MeshData data, MeshLayout layout,
+                       std::function<bool()> current = {}, Profiling::TimePoint dirtySince = {});
+        void QueueGpuMesh(MeshId id, const Voxels::ChunkNeighbors& chunk, bool merge,
+                          std::function<bool()> current, Profiling::TimePoint dirtySince = {});
         Batch RecordUploads(const std::shared_ptr<GCommandList>& cmd);
         void MarkSubmitted(Batch batch, UINT64 fence);
+        bool Idle() const { return pending_.empty() && inFlight_.empty(); }
         void PublishCompletedUploads(const GCommandQueue& queue);
 
     private:
         void LoadStudyTexture(const std::shared_ptr<GCommandList>& cmdList);
         void GenerateMipMaps();
+        void BuildBlockTextures(const std::shared_ptr<GCommandList>& cmd);
         void BuildMaterials();
         struct Slot {
             ModelVersion current;
             std::uint64_t revision = 0;
+            std::function<bool()> stillCurrent;
         };
         struct Request {
             GeometryGenerator::MeshData data;
             MeshLayout layout;
+            std::unique_ptr<Voxels::GpuMeshInput> gpu;
+            bool merge = false;
+            Profiling::TimePoint dirtySince{};
         };
+        void Queue(MeshId id, Request request, std::function<bool()> current);
         struct InFlight {
             Batch batch;
             UINT64 fence;
+            Profiling::TimePoint submitted{};
         };
 
         std::shared_ptr<GDevice> device_;
+        Voxels::GpuMesher gpuMesher_;
         AssetsLoader loader;
         GDescriptor srvHeap;
+        std::shared_ptr<GTexture> blockTextures_;
         std::unordered_map<BuiltinTexture, UINT> textureIndices_;
         std::unordered_map<BuiltinMaterial, UINT> materialIndices_;
         MeshId nextId_ = 1;
@@ -76,6 +100,7 @@ namespace Common {
         std::unordered_map<BuiltinMesh, MeshId> builtinMeshes_;
         std::unordered_map<MeshId, Request> pending_;
         std::deque<InFlight> inFlight_;
+        Profiling::FrameMetrics* metrics_ = nullptr;
     };
 }
 

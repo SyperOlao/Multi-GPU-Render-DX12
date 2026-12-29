@@ -1,0 +1,56 @@
+#pragma once
+#include "Voxels/VoxelMesher.h"
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <stdexcept>
+
+namespace VoxelTest {
+    using namespace Voxels;
+    inline void Check(bool ok, const char* message) {
+        if (!ok) throw std::runtime_error(message);
+    }
+
+    // Expand each rectangle to (cell, normal, texture slice) for a direct surface comparison.
+    using Face = std::array<int, 7>;
+    inline std::vector<Face> Faces(const GeometryGenerator::MeshData& mesh, const VoxelChunk& chunk) {
+        std::vector<Face> faces;
+        Check(mesh.Vertices.size() % 4 == 0 && mesh.Indices32.size() == mesh.Vertices.size() / 4 * 6,
+              "Invalid quad layout");
+        for (std::size_t i = 0; i < mesh.Vertices.size(); i += 4) {
+            const auto& a = mesh.Vertices[i];
+            const auto& c = mesh.Vertices[i+2];
+            const int layer = static_cast<int>(a.TangentU.x);
+            for (int corner = 0; corner < 4; ++corner)
+                Check(mesh.Vertices[i+corner].TangentU.x == layer, "Mixed layers within one quad");
+            const auto lo = Vector3::Min(a.Position, c.Position) - a.Normal * 0.5f + Vector3{0.5f, 0.5f, 0.5f};
+            const auto extent = Vector3::Max(a.Position, c.Position) - Vector3::Min(a.Position, c.Position);
+            const int width = std::max(1, static_cast<int>(extent.x));
+            const int height = std::max(1, static_cast<int>(extent.y));
+            const int depth = std::max(1, static_cast<int>(extent.z));
+            const auto uv = c.TexCord - a.TexCord;
+            Check(std::abs(uv.x * uv.y) == width * height * depth, "Texture stretching");
+            for (int x = 0; x < width; ++x)
+                for (int y = 0; y < height; ++y)
+                    for (int z = 0; z < depth; ++z) {
+                        const int px = static_cast<int>(lo.x) + x;
+                        const int py = static_cast<int>(lo.y) + y;
+                        const int pz = static_cast<int>(lo.z) + z;
+                        const auto type = chunk.GetBlock(px, py, pz);
+                        Check(type != BlockType::Air && TextureLayer(type) == layer, "Face has wrong material or owner");
+                        faces.push_back({px, py, pz, static_cast<int>(a.Normal.x), static_cast<int>(a.Normal.y),
+                                         static_cast<int>(a.Normal.z), layer});
+                    }
+        }
+        std::sort(faces.begin(), faces.end());
+        return faces;
+    }
+
+    inline VoxelChunk Pattern(bool full) {
+        constexpr int n = VoxelChunk::Size;
+        VoxelChunk::Cells cells{};
+        for (int i = 0; i < VoxelChunk::Volume; ++i)
+            if (full || (i/(n*n) + i/n%n + i%n) % 2 == 0) cells[i] = BlockType::Grass;
+        return VoxelChunk::Pack(cells);
+    }
+}

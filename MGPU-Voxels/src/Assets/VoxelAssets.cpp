@@ -7,11 +7,15 @@
 #include "Voxels/VoxelModelBuilder.h"
 #include "GDevice.h"
 #include "Material.h"
+#include "Voxels/VoxelChunk.h"
+#include <DirectXTex.h>
+#include <random>
 #include <algorithm>
 #include <stdexcept>
 
 namespace Common {
-    VoxelAssets::VoxelAssets(const std::shared_ptr<GDevice>& device) : device_(device), loader(device) {}
+    VoxelAssets::VoxelAssets(const std::shared_ptr<GDevice>& device)
+        : device_(device), gpuMesher_(device->GetDXDevice().Get()), loader(device) {}
 
     void VoxelAssets::LoadStartupTextures() {
         auto queue = device_->GetCommandQueue(GQueueType::Compute);
@@ -19,7 +23,8 @@ namespace Common {
         LoadStudyTexture(cmd);
         queue->WaitForFenceValue(queue->ExecuteCommandList(cmd));
         GenerateMipMaps();
-        srvHeap = device_->AllocateDescriptors(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, TextureCount());
+        // The extra SRV is a Texture2DArray, outside the ordinary Texture2D table.
+        srvHeap = device_->AllocateDescriptors(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, TextureCount() + 1);
         BuildMaterials();
         const auto skyIndex = SkyIndex();
         const auto texture = loader.GetTexture(skyIndex);
@@ -111,7 +116,62 @@ namespace Common {
 
         seamless->InitMaterial(&srvHeap);
     }
+
+    void VoxelAssets::BuildBlockTextures(const std::shared_ptr<GCommandList>& cmd) {
+        // Small, repeatable tiles with the same resolution and mip chain on every slice.
+        using Voxels::BlockType;
+        struct Tile {
+            BlockType type;
+            std::uint8_t r, g, b;
+        };
+        constexpr Tile tiles[] = {
+            {BlockType::Grass, 108, 157, 65},
+            {BlockType::Dirt, 143, 95, 61},
+            {BlockType::Stone, 133, 137, 143}
+        };
+        constexpr UINT16 layers = static_cast<UINT16>(std::size(tiles));
+        constexpr UINT side = 16;
+        constexpr auto format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        DirectX::ScratchImage base, mips;
+        ThrowIfFailed(base.Initialize2D(format, side, side, layers, 1));
+        std::mt19937 rng{17};
+        for (const auto& tile : tiles) {
+            const auto* image = base.GetImage(0, Voxels::TextureLayer(tile.type), 0);
+            for (UINT y = 0; y < side; ++y) {
+                for (UINT x = 0; x < side; ++x) {
+                    auto* rgba = image->pixels + y * image->rowPitch + x * 4;
+                    const int shade = static_cast<int>(rng() % 39) - 19;
+                    rgba[0] = static_cast<std::uint8_t>(tile.r + shade);
+                    rgba[1] = static_cast<std::uint8_t>(tile.g + shade);
+                    rgba[2] = static_cast<std::uint8_t>(tile.b + shade);
+                    rgba[3] = 255;
+                }
+            }
+        }
+
+        ThrowIfFailed(DirectX::GenerateMipMaps(base.GetImages(), base.GetImageCount(), base.GetMetadata(),
+                                               DirectX::TEX_FILTER_BOX, 0, mips));
+        const auto levels = static_cast<UINT16>(mips.GetMetadata().mipLevels);
+        const auto desc = CD3DX12_RESOURCE_DESC::Tex2D(format, side, side, layers, levels);
+        blockTextures_ = std::make_shared<GTexture>(device_, desc, L"Voxel materials");
+        std::vector<D3D12_SUBRESOURCE_DATA> data;
+        ThrowIfFailed(DirectX::PrepareUpload(device_->GetDXDevice().Get(), mips.GetImages(),
+                                             mips.GetImageCount(), mips.GetMetadata(), data));
+        cmd->UpdateSubresource(*blockTextures_, data.data(), data.size());
+        cmd->TransitionBarrier(blockTextures_->GetD3D12Resource(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        cmd->FlushResourceBarriers();
+
+        D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+        view.Format = format;
+        view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+        view.Texture2DArray.ArraySize = layers;
+        view.Texture2DArray.MipLevels = levels;
+        blockTextures_->CreateShaderResourceView(&view, &srvHeap, BlockTextureIndex());
+    }
+
     void VoxelAssets::RecordStartupModels(const std::shared_ptr<GCommandList>& cmd) {
+        BuildBlockTextures(cmd);
         const auto sphere = CreateMeshSlot();
         builtinMeshes_.emplace(BuiltinMesh::Sphere, sphere);
         slots_.at(sphere).current.model = loader.GenerateSphere(cmd);
@@ -161,6 +221,12 @@ namespace Common {
         return it == slots_.end() ? ModelVersion{} : it->second.current;
     }
 
+    void VoxelAssets::ObserveMainDraw(MeshId id) {
+        auto& stamp = slots_.at(id).current.dirtySince;
+        if (metrics_) metrics_->firstDraws.Observe(stamp);
+        else stamp = {};
+    }
+
     MeshId VoxelAssets::CreateMeshSlot() {
         const auto id = nextId_++;
         slots_.try_emplace(id);
@@ -178,18 +244,54 @@ namespace Common {
         }
     }
 
-    void VoxelAssets::QueueMesh(MeshId id, GeometryGenerator::MeshData data, const MeshLayout layout) {
+    void VoxelAssets::QueueMesh(MeshId id, GeometryGenerator::MeshData data, const MeshLayout layout,
+                                std::function<bool()> current, Profiling::TimePoint dirtySince) {
+        Queue(id, {std::move(data), layout, {}, false, dirtySince}, std::move(current));
+    }
+
+    void VoxelAssets::QueueGpuMesh(MeshId id, const Voxels::ChunkNeighbors& chunk, bool merge,
+                                  std::function<bool()> current, Profiling::TimePoint dirtySince) {
+        Queue(id, {{}, MeshLayout::VoxelQuads, std::make_unique<Voxels::GpuMeshInput>(chunk), merge, dirtySince},
+              std::move(current));
+    }
+
+    void VoxelAssets::Queue(MeshId id, Request request, std::function<bool()> current) {
         auto& slot = slots_.at(id);
-        pending_.insert_or_assign(id, Request{std::move(data), layout});
+        pending_.insert_or_assign(id, std::move(request));
+        slot.stillCurrent = std::move(current);
         ++slot.revision;
     }
 
     VoxelAssets::Batch VoxelAssets::RecordUploads(const std::shared_ptr<GCommandList>& cmd) {
         Batch batch;
         batch.reserve(pending_.size());
-        for (const auto& [id, request] : pending_) {
-            auto model = Voxels::VoxelModelBuilder::Upload(request.data, cmd);
-            batch.push_back({id, slots_.at(id).revision, {std::move(model), request.layout}});
+        auto* stats = metrics_ ? &metrics_->uploads : nullptr;
+        if (stats) stats->pending = static_cast<unsigned>(pending_.size());
+        for (auto& [id, request] : pending_) {
+            Upload upload{id, slots_.at(id).revision};
+            upload.version.layout = request.layout;
+            if (request.gpu) {
+                upload.bytes = sizeof(*request.gpu);
+                using Clock = std::chrono::steady_clock;
+                const auto start = stats ? Clock::now() : Clock::time_point{};
+                upload.build = gpuMesher_.Record(cmd->GetGraphicsCommandList().Get(), *request.gpu, request.merge);
+                if (stats) {
+                    stats->inputBytes += upload.bytes;
+                    stats->dispatchMs += Profiling::ElapsedMs(start, Clock::now());
+                }
+            } else {
+                const auto vertices = request.data.Vertices.size() * sizeof(Vertex);
+                const auto indices = request.data.Indices32.size() * sizeof(DWORD);
+                upload.bytes = vertices + indices;
+                if (stats) {
+                    stats->vertexBytes += vertices;
+                    stats->indexBytes += indices;
+                }
+                upload.version.quads = request.data.Indices32.size() / 6;
+                upload.version.model = Voxels::VoxelModelBuilder::Upload(std::move(request.data), cmd, stats);
+            }
+            upload.version.dirtySince = request.dirtySince;
+            batch.push_back(std::move(upload));
         }
         pending_.clear();
         return batch;
@@ -197,17 +299,49 @@ namespace Common {
 
     void VoxelAssets::MarkSubmitted(Batch batch, UINT64 fence) {
         if (!batch.empty())
-            inFlight_.push_back({std::move(batch), fence});
+            inFlight_.push_back({std::move(batch), fence,
+                                 metrics_ ? std::chrono::steady_clock::now() : Profiling::TimePoint{}});
+        if (metrics_) {
+            auto& u = metrics_->uploads;
+            for (const auto& submission : inFlight_) {
+                u.inFlight += static_cast<unsigned>(submission.batch.size());
+                for (const auto& upload : submission.batch) u.inFlightBytes += upload.bytes;
+            }
+        }
     }
 
     void VoxelAssets::PublishCompletedUploads(const GCommandQueue& queue) {
+        using Clock = std::chrono::steady_clock;
+        auto* stats = metrics_ ? &metrics_->uploads : nullptr;
+        const auto start = stats ? Clock::now() : Clock::time_point{};
         while (!inFlight_.empty() && queue.IsFinish(inFlight_.front().fence)) {
             for (auto& upload : inFlight_.front().batch) {
                 auto slot = slots_.find(upload.id);
-                if (slot != slots_.end() && slot->second.revision == upload.revision)
-                    slot->second.current = std::move(upload.version);
+                // The world may have changed again while this upload was waiting on its fence.
+                if (slot == slots_.end() || slot->second.revision != upload.revision ||
+                    (slot->second.stillCurrent && !slot->second.stillCurrent())) {
+                    if (stats) ++stats->discarded;
+                    continue;
+                }
+                if (upload.build) {
+                    const auto header = upload.build->ReadHeader();
+                    if (header.overflow)
+                        throw DxException(L"GPU voxel mesh exceeded its quad capacity");
+                    upload.version.quads = header.draw.InstanceCount;
+                    if (header.commands)
+                        upload.version.indirect = std::move(upload.build->mesh);
+                }
+                // Publishing an empty version also removes the previous surface.
+                slot->second.current = std::move(upload.version);
+                if (stats) {
+                    ++stats->published;
+                    const auto submitted = inFlight_.front().submitted;
+                    if (submitted != Profiling::TimePoint{})
+                        stats->submitToPublish.Add(Profiling::ElapsedMs(submitted, Clock::now()));
+                }
             }
             inFlight_.pop_front();
         }
+        if (stats) stats->publishMs += Profiling::ElapsedMs(start, Clock::now());
     }
 }

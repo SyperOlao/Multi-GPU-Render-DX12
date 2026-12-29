@@ -1,6 +1,8 @@
 #pragma once
 #include "d3dApp.h"
 #include "FrameResource.h"
+#include "App/VoxelBenchmark.h"
+#include "Profiling/Profiler.h"
 #include "Scene/Scene.h"
 #include "Scene/SceneModules.h"
 #include "Rendering/VoxelRenderer.h"
@@ -8,15 +10,22 @@
 namespace Common {
     class VoxelModule;
 
+    struct VoxelOptions {
+        int benchmarkRadius = 0;
+        bool gpu = false;
+        MeshingMode mode = MeshingMode::Greedy;
+    };
+
     class SampleApp final : public D3DApp {
     public:
-        explicit SampleApp(HINSTANCE instance);
+        explicit SampleApp(HINSTANCE instance, VoxelOptions options = {});
         ~SampleApp() override;
         bool Initialize() override;
 
     private:
         LRESULT MsgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) override;
         void OnResize() override;
+        void CalculateFrameStats() override;
         void Update(const GameTimer& timer) override;
         void Draw(const GameTimer& timer) override;
         bool CanRender() const;
@@ -30,6 +39,9 @@ namespace Common {
         FrameRing frames_;
         FrameResource* prepared_ = nullptr;
         DebugOptions debug_;
+        VoxelOptions options_;
+        std::unique_ptr<VoxelBenchmark> benchmark_;
+        std::unique_ptr<Profiling::Profiler> profiler_;
         bool ready_ = false;
     };
 }

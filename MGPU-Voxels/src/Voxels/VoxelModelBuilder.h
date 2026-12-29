@@ -5,6 +5,7 @@
 
 #pragma once
 #include <memory>
+#include "Profiling/FrameMetrics.h"
 
 #ifndef MGPU_VOXELS_VOXELMODELBUILDER_H
 #define MGPU_VOXELS_VOXELMODELBUILDER_H
@@ -14,8 +15,9 @@ namespace Voxels {
     class VoxelModelBuilder {
 public:
         static std::shared_ptr<GModel> Upload(
-            const GeometryGenerator::MeshData& data,
-            const std::shared_ptr<PEPEngine::Graphics::GCommandList>& cmdList);
+            GeometryGenerator::MeshData&& data,
+            const std::shared_ptr<PEPEngine::Graphics::GCommandList>& cmdList,
+            Profiling::UploadMetrics* metrics = nullptr);
     };
 }
 

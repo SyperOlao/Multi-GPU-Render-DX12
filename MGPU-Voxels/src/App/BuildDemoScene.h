@@ -8,7 +8,7 @@
 namespace Common {
     class SceneModules;
     class VoxelModule;
-    VoxelModule&  BuildDemoScene(SceneModules &modules, float aspectRatio);
+    VoxelModule&  BuildDemoScene(SceneModules &modules, float aspectRatio, int radius = 1);
 }
 
 

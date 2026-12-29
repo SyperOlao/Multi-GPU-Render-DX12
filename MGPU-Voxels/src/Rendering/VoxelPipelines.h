@@ -23,7 +23,8 @@ namespace Common {
 
         GraphicPSO &Get(RenderMode mode) const;
 
-        GraphicPSO &VoxelGrid() const;
+        GraphicPSO &VoxelSurface(bool grid) const;
+        GraphicPSO &Indirect(RenderMode mode, bool grid) const;
 
     private:
         void BuildShadersAndInputLayout();
@@ -39,7 +40,11 @@ namespace Common {
         std::unique_ptr<GRootSignature> ssaoRootSignature;
         std::unordered_map<ShaderId, std::unique_ptr<GShader>> shaders;
         std::unordered_map<RenderMode, std::unique_ptr<GraphicPSO> > psos;
+        std::unique_ptr<GraphicPSO> voxelPSO;
         std::unique_ptr<GraphicPSO> voxelGridPSO;
+        std::unordered_map<RenderMode, std::unique_ptr<GraphicPSO>> indirectPSOs;
+        std::unique_ptr<GraphicPSO> indirectGridPSO;
+        std::vector<D3D12_INPUT_ELEMENT_DESC> voxelInputLayout;
         std::vector<D3D12_INPUT_ELEMENT_DESC> defaultInputLayout;
         std::vector<D3D12_INPUT_ELEMENT_DESC> treeSpriteInputLayout;
     };

@@ -26,6 +26,7 @@ namespace Common {
         void SetActiveCamera(EntityId id);
 
         void SetShadowCaster(EntityId id);
+        void SetShadowCenter(Vector3 center) { shadowBounds_.Center = center; }
 
         [[nodiscard]] std::shared_ptr<Camera> ActiveCamera() const;
 

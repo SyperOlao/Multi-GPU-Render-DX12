@@ -1,11 +1,19 @@
 #include "Common.hlsl"
 
+#ifdef VOXEL
+Texture2DArray blockTextures : register(t0, space2);
+#endif
+
 struct VertexIn
 {
     float3 PosL : POSITION;
     float3 NormalL : NORMAL;
     float2 TexC : TEXCOORD;
+#ifdef VOXEL
+    float Layer : TEXCOORD1;
+#else
     float3 TangentU : TANGENT;
+#endif
 };
 
 struct VertexOut
@@ -15,7 +23,11 @@ struct VertexOut
     float4 SsaoPosH : POSITION1;
     float3 PosW : POSITION2;
     float3 NormalW : NORMAL;
+#ifdef VOXEL
+    nointerpolation float Layer : TEXCOORD2;
+#else
     float3 TangentW : TANGENT;
+#endif
     float2 TexC : TEXCOORD;
 };
 
@@ -38,7 +50,11 @@ VertexOut VS(VertexIn vin)
 
     vout.PosView = mul(posW, worldBuffer.ViewProj);
 
+#ifdef VOXEL
+    vout.Layer = vin.Layer;
+#else
     vout.TangentW = mul(vin.TangentU, (float3x3)objectBuffer.World);
+#endif
 
     float4 texC = mul(float4(vin.TexC, 0.0f, 1.0f), objectBuffer.TexTransform);
     vout.TexC = mul(texC, matData.MatTransform).xy;
@@ -59,22 +75,20 @@ float4 PS(VertexOut pin) : SV_Target
     float4 diffuseAlbedo = matData.DiffuseAlbedo;
     float3 fresnelR0 = matData.FresnelR0;
     float roughness = matData.Roughness;
-    uint diffuseMapIndex = matData.DiffuseMapIndex;
-    uint normalMapIndex = matData.NormalMapIndex;
-
-    diffuseAlbedo *= texturesMaps[diffuseMapIndex].Sample(gsamAnisotropicWrap, pin.TexC);
-
+    pin.NormalW = normalize(pin.NormalW);
+#ifdef VOXEL
+    diffuseAlbedo *= blockTextures.Sample(gsamAnisotropicWrap, float3(pin.TexC, pin.Layer));
+    float3 bumpedNormalW = pin.NormalW;
+    float shininess = 0.1f;
+#else
+    diffuseAlbedo *= texturesMaps[matData.DiffuseMapIndex].Sample(gsamAnisotropicWrap, pin.TexC);
 #ifdef ALPHA_TEST
     clip(diffuseAlbedo.a - 0.3f);
 #endif
-
-    pin.NormalW = normalize(pin.NormalW);
-
-    float4 normalMapSample = texturesMaps[normalMapIndex].Sample(gsamAnisotropicWrap, pin.TexC);
+    float4 normalMapSample = texturesMaps[matData.NormalMapIndex].Sample(gsamAnisotropicWrap, pin.TexC);
     float3 bumpedNormalW = NormalSampleToWorldSpace(normalMapSample.rgb, pin.NormalW, pin.TangentW);
-
-
-    //bumpedNormalW = pin.NormalW;
+    float shininess = (1.0f - roughness) * normalMapSample.a;
+#endif
 
 
     float3 toEyeW = normalize(worldBuffer.EyePosW - pin.PosW);
@@ -91,7 +105,6 @@ float4 PS(VertexOut pin) : SV_Target
     shadowFactor[0] = CalcShadowFactor(pin.ShadowPosH);
 
 
-    const float shininess = (1.0f - roughness) * normalMapSample.a;
     Material mat = {diffuseAlbedo, fresnelR0, shininess};
     float4 directLight = ComputeLighting(worldBuffer.Lights, mat, pin.PosW,
                                          bumpedNormalW, toEyeW, shadowFactor);

@@ -5,24 +5,59 @@
 #include "VoxelModule.h"
 #include "Scene/Scene.h"
 #include "Assets/VoxelAssets.h"
-#include "Voxels/VoxelMesher.h"
+#include <cmath>
 #include "Transform.h"
 #include <random>
+#include <chrono>
 #include <stdexcept>
 #include "Voxels/VoxelTerrain.h"
 
 #include "Voxels/VoxelRaycast.h"
 
 namespace Common {
-    VoxelModule::VoxelModule(const MeshingMode mode) : mode_(mode) {
+    using Clock = std::chrono::steady_clock;
+    using Milliseconds = std::chrono::duration<double, std::milli>;
+
+    VoxelModule::VoxelModule(const MeshingMode mode, int radius)
+        : radius_(radius), world_({-radius, 0, -radius}, {radius-1, 0, radius-1}), mode_(mode) {
+    }
+
+    void VoxelModule::BeginMetrics(Profiling::FrameMetrics* metrics) {
+        if ((metrics != nullptr) != (metrics_ != nullptr)) scheduler_.TrackWorkers(metrics != nullptr);
+        metrics_ = metrics;
+        world_.TrackDirtyTime(metrics != nullptr);
+    }
+
+    void VoxelModule::SampleQueues() {
+        if (!metrics_) return;
+        metrics_->greedy = mode_ == MeshingMode::Greedy;
+        metrics_->resident = static_cast<unsigned>(world_.Chunks().size());
+        metrics_->dirtyAfter = static_cast<unsigned>(world_.DirtyCount());
+        metrics_->streaming = streaming_;
+        metrics_->gpuMeshing = gpuMeshing_;
+        metrics_->workers = scheduler_.SampleWorkers();
     }
 
     void VoxelModule::Attach(Scene &scene, VoxelAssets &assets) {
         Fill(ChunkPattern::Terrain);
         world_.MarkAllDirty();
+        SyncObjects(scene, assets);
+    }
 
+    void VoxelModule::SyncObjects(Scene& scene, VoxelAssets& assets) {
+        syncNeeded_ = false;
+        for (auto it = renderData_.begin(); it != renderData_.end();) {
+            if (world_.Revision(it->first)) {
+                ++it;
+                continue;
+            }
+            scene.RemoveObject(it->second.entity);
+            assets.RemoveMesh(it->second.mesh);
+            it = renderData_.erase(it);
+        }
         for (const auto &pair: world_.Chunks()) {
             const auto c = pair.first;
+            if (renderData_.count(c)) continue;
             const auto base = Voxels::FirstCell(c);
             auto object = MakeSceneObject(ObjectKind::Chunk);
             object->GetTransform()->SetPosition({
@@ -38,11 +73,10 @@ namespace Common {
                                     item.mesh, assets.MaterialIndex(BuiltinMaterial::Seamless)
                                 });
         }
-        RebuildDirty(assets);
     }
 
     void VoxelModule::SetBlock(const int x, const int y, const int z, const bool solid) {
-        world_.SetBlock({x, y, z}, solid);
+        terrain_.Edit(world_, {x, y, z}, solid ? Voxels::BlockType::Grass : Voxels::BlockType::Air);
     }
 
     void VoxelModule::SetMeshingMode(const MeshingMode mode) {
@@ -53,8 +87,44 @@ namespace Common {
     }
 
 
-    void VoxelModule::Update(Scene &, VoxelAssets &assets, float) {
-        RebuildDirty(assets);
+    void VoxelModule::ToggleStreaming() {
+        if (pattern_ != ChunkPattern::Terrain) Fill(ChunkPattern::Terrain);
+        streaming_ = !streaming_;
+        syncNeeded_ = true;
+    }
+
+    void VoxelModule::UpdateWindow(Scene& scene) {
+        Voxels::ChunkCoord first{-radius_, 0, -radius_}, last{radius_-1, 0, radius_-1};
+        if (streaming_) {
+            const auto camera = scene.ActiveCamera();
+            if (!camera) return;
+            const auto pos = camera->gameObject->GetTransform()->GetWorldPosition();
+            const auto index = [](float p) { return Voxels::ChunkIndex(static_cast<int>(std::floor(p + 0.5f))); };
+            const int x = index(pos.x), z = index(pos.z);
+            constexpr int range = 3;
+            first = {x-range, 0, z-range};
+            last = {x+range, 0, z+range};
+        }
+        if (!syncNeeded_ && first == world_.Chunks().begin()->first) return;
+        const auto start = Clock::now();
+        terrain_.Move(world_, first, last);
+        timings_.generationMs += Milliseconds(Clock::now()-start).count();
+        syncNeeded_ = true;
+    }
+
+    void VoxelModule::Update(Scene& scene, VoxelAssets &assets, float) {
+        if (streaming_ || syncNeeded_) UpdateWindow(scene);
+        if (syncNeeded_) {
+            const auto lo = world_.MinCell(), hi = world_.EndCell();
+            scene.SetShadowCenter(streaming_ ? Vector3{(lo.x+hi.x-1)*0.5f, 7.5f, (lo.z+hi.z-1)*0.5f}
+                                             : Vector3::Zero);
+            SyncObjects(scene, assets);
+        }
+        if (metrics_) metrics_->dirtyBefore = static_cast<unsigned>(world_.DirtyCount());
+        if (!gpuMeshing_) {
+            const auto scheduled = scheduler_.Schedule(world_, mode_);
+            if (metrics_) metrics_->scheduled += scheduled;
+        }
     }
 
     void VoxelModule::Detach(Scene &scene, VoxelAssets &assets) {
@@ -72,45 +142,81 @@ namespace Common {
                            : MeshingMode::Greedy);
     }
 
-    void VoxelModule::Fill(const ChunkPattern pattern) {
-        if (pattern == ChunkPattern::Terrain) {
-            Voxels::VoxelTerrain::Fill(world_);
-            return;
-        }
-        std::mt19937 rng{42u};
-        const auto lo = world_.MinCell();
-        const auto hi = world_.EndCell();
-        for (int x = lo.x; x < hi.x; ++x)
-            for (int y = lo.y; y < hi.y; ++y)
-                for (int z = lo.z; z < hi.z; ++z) {
-                    bool solid = true;
-                    if (pattern == ChunkPattern::Random)
-                        solid = (rng() & 1u) != 0;
-                    else if (pattern == ChunkPattern::Checkerboard)
-                        solid = (x + y + z) % 2 == 0;
-                    SetBlock(x, y, z, solid);
-                }
+    void VoxelModule::ToggleGpuMeshing() {
+        gpuMeshing_ = !gpuMeshing_;
+        world_.MarkAllDirty();
     }
 
-    void VoxelModule::RebuildDirty(VoxelAssets &assets) {
-        while (const auto next = world_.NextDirty()) {
-            const auto c = *next;
-            const auto& item = renderData_.at(c);
-            const auto neighbors = world_.Neighbors(c);
-            auto data = mode_ == MeshingMode::Greedy
-                      ? Voxels::VoxelMesher::BuildGreedyMeshing(neighbors)
-                      : Voxels::VoxelMesher::BuildCulling(neighbors);
+    const char* VoxelModule::MesherName() const {
+        if (gpuMeshing_) return mode_ == MeshingMode::Greedy ? "GPU Merge" : "GPU Culling";
+        return mode_ == MeshingMode::Greedy ? "CPU Greedy" : "CPU Culling";
+    }
 
-            const auto quads = data.Indices32.size() / 6;
-            const std::string mode = mode_ == MeshingMode::Greedy ? "Greedy" : "Culling";
-            const auto line = "[Voxels] " + mode + " (" + std::to_string(c.x) + ","
-                            + std::to_string(c.y) + "," + std::to_string(c.z)
-                            + ") quads=" + std::to_string(quads) + "\n";
-            OutputDebugStringA(line.c_str());
-
-            assets.QueueMesh(item.mesh, std::move(data), MeshLayout::VoxelQuads);
-            world_.MarkMeshQueued(c);
+    void VoxelModule::Fill(const ChunkPattern pattern) {
+        const auto start = Clock::now();
+        terrain_.ClearEdits();
+        pattern_ = pattern;
+        if (pattern == ChunkPattern::Terrain) {
+            Voxels::VoxelTerrain::Fill(world_);
+        } else {
+            // Fixed benchmark patterns use the original bounds and random traversal order.
+            if (streaming_ || syncNeeded_) {
+                streaming_ = false;
+                world_.Resize({-radius_, 0, -radius_}, {radius_-1, 0, radius_-1});
+                syncNeeded_ = true;
+            }
+            if (pattern == ChunkPattern::Random) {
+                std::mt19937 rng{42u};
+                const auto lo = world_.MinCell(), hi = world_.EndCell();
+                for (int x = lo.x; x < hi.x; ++x)
+                    for (int y = lo.y; y < hi.y; ++y)
+                        for (int z = lo.z; z < hi.z; ++z)
+                            world_.SetBlock({x, y, z}, (rng() & 1u) != 0);
+            } else {
+                // Both patterns repeat at every even-sized chunk boundary.
+                constexpr int n = Voxels::VoxelChunk::Size;
+                static_assert(n % 2 == 0);
+                Voxels::VoxelChunk::Cells cells{};
+                for (int x = 0; x < n; ++x)
+                    for (int y = 0; y < n; ++y)
+                        for (int z = 0; z < n; ++z)
+                            if (pattern == ChunkPattern::Full || (x+y+z) % 2 == 0)
+                                cells[(x*n+y)*n+z] = Voxels::BlockType::Grass;
+                const auto blocks = Voxels::VoxelChunk::Pack(cells);
+                for (const auto& pair : world_.Chunks()) world_.Replace(pair.first, blocks);
+            }
         }
+        timings_.generationMs += Milliseconds(Clock::now()-start).count();
+    }
+
+    void VoxelModule::CollectMeshes(VoxelAssets &assets) {
+        const auto stats = scheduler_.Collect(world_, [&](Voxels::ChunkCoord c, std::uint64_t revision,
+                                                              GeometryGenerator::MeshData&& data) {
+            assets.QueueMesh(renderData_.at(c).mesh, std::move(data), MeshLayout::VoxelQuads,
+                             [this, c, revision] { return world_.Revision(c) == revision; },
+                             metrics_ ? world_.Chunks().at(c).dirtySince : Profiling::TimePoint{});
+        });
+        timings_.meshMs += stats.meshMs;
+        timings_.rebuilt += stats.finished;
+        if (metrics_) metrics_->stale += stats.stale;
+        // Drain invalidated worker results even after switching to GPU.
+        if (!gpuMeshing_ || !world_.DirtyCount()) return;
+        static_assert(sizeof(Voxels::GpuMeshInput) * Voxels::MeshScheduler::BuildsPerFrame
+                      <= Voxels::MeshScheduler::UploadBytesPerFrame);
+        const auto start = Clock::now();
+        for (auto i = stats.finished; i < Voxels::MeshScheduler::BuildsPerFrame; ++i) {
+            const auto next = world_.NextDirty();
+            if (!next) break;
+            const auto c = *next;
+            const auto revision = world_.Revision(c);
+            assets.QueueGpuMesh(renderData_.at(c).mesh, world_.Neighbors(c), mode_ == MeshingMode::Greedy,
+                                [this, c, revision] { return world_.Revision(c) == revision; },
+                                metrics_ ? world_.Chunks().at(c).dirtySince : Profiling::TimePoint{});
+            if (metrics_) ++metrics_->scheduled;
+            world_.MarkMeshQueued(c);
+            ++timings_.rebuilt;
+        }
+        timings_.meshMs += Milliseconds(Clock::now()-start).count();
     }
 
     void VoxelModule::EditAt(const Scene &scene, const CameraView &view, const int x, const int y, const int width,
@@ -131,6 +237,6 @@ namespace Common {
             return;
 
         const auto target = place ? *hit->placement : hit->block;
-        SetBlock(target.x, target.y, target.z, place);
+        terrain_.Edit(world_, target, place ? selected_ : Voxels::BlockType::Air);
     }
 }

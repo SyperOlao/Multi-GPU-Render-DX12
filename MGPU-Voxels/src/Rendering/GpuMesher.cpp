@@ -1,0 +1,152 @@
+#include "GpuMesher.h"
+#include "d3dUtil.h"
+#include <d3dcompiler.h>
+#include <cstddef>
+#include <cstring>
+#include <stdexcept>
+
+namespace Voxels {
+    using namespace PEPEngine::Utils;
+    static_assert(VoxelChunk::Size == 16 && sizeof(GpuMeshInput) == 32 + 18*18*18);
+    static_assert(GpuMesher::HeaderOffset + sizeof(GpuMeshInput) <= D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+
+    GpuMeshInput::GpuMeshInput(const ChunkNeighbors& chunk) {
+        constexpr int n = VoxelChunk::Size;
+        for (int x = -1; x <= n; ++x)
+            for (int y = -1; y <= n; ++y)
+                for (int z = -1; z <= n; ++z) {
+                    // Only the six axis neighbors are used. Leave edges and corners empty.
+                    if ((x < 0 || x == n) + (y < 0 || y == n) + (z < 0 || z == n) > 1) continue;
+                    blocks[((x+1)*Side + y+1)*Side + z+1] = chunk.GetBlock(x,y,z);
+                }
+    }
+
+    namespace {
+        // All owners are on the render thread. A pool-only reference means
+        // neither the submission FIFO nor any live slot or frame needs it.
+        template<class T, class Factory>
+        std::shared_ptr<const T> Acquire(std::vector<std::shared_ptr<const T>>& pool, Factory create) {
+            for (const auto& item : pool)
+                if (item.use_count() == 1) return item;
+            return pool.emplace_back(std::make_shared<T>(create()));
+        }
+
+        ComPtr<ID3D12Resource> Buffer(ID3D12Device* device, D3D12_HEAP_TYPE type, UINT bytes,
+                                     D3D12_RESOURCE_STATES state, D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE) {
+            const CD3DX12_HEAP_PROPERTIES heap(type);
+            const auto desc = CD3DX12_RESOURCE_DESC::Buffer(bytes, flags);
+            ComPtr<ID3D12Resource> buffer;
+            ThrowIfFailed(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr,
+                                                          IID_PPV_ARGS(&buffer)));
+            return buffer;
+        }
+    }
+
+    GpuMesher::GpuMesher(ID3D12Device* device) : device_(device) {
+        CD3DX12_ROOT_PARAMETER params[3];
+        params[0].InitAsUnorderedAccessView(0);
+        params[1].InitAsConstants(3, 0);
+        params[2].InitAsUnorderedAccessView(1);
+        const CD3DX12_ROOT_SIGNATURE_DESC desc(3, params);
+        ComPtr<ID3DBlob> blob;
+        ThrowIfFailed(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr));
+        ThrowIfFailed(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                                                  IID_PPV_ARGS(&root_)));
+        const auto pipeline = [&](const char* entry, ComPtr<ID3D12PipelineState>& pso) {
+            ComPtr<ID3DBlob> code, error;
+            const auto hr = D3DCompileFromFile(L"Shaders\\VoxelMeshing.hlsl", nullptr,
+                D3D_COMPILE_STANDARD_FILE_INCLUDE, entry, "cs_5_1", D3DCOMPILE_ENABLE_STRICTNESS, 0, &code, &error);
+            if (error) OutputDebugStringA(static_cast<const char*>(error->GetBufferPointer()));
+            ThrowIfFailed(hr);
+            D3D12_COMPUTE_PIPELINE_STATE_DESC state{};
+            state.pRootSignature = root_.Get();
+            state.CS = {code->GetBufferPointer(), code->GetBufferSize()};
+            ThrowIfFailed(device->CreateComputePipelineState(&state, IID_PPV_ARGS(&pso)));
+        };
+        pipeline("Build", build_);
+        pipeline("Finish", finish_);
+
+        // One count and at most one quad per cell in each (face, slice, material)
+        // partition. Only the two dispatches use this buffer, in direct queue order.
+        constexpr UINT side = VoxelChunk::Size;
+        constexpr UINT materials = static_cast<UINT>(BlockType::Stone);
+        static_assert(materials == 3, "Keep the row masks and partitions in VoxelMeshing.hlsl in sync");
+        constexpr UINT partitions = 6 * side * materials;
+        mergeScratch_ = Buffer(device, D3D12_HEAP_TYPE_DEFAULT, partitions * (1 + side*side) * sizeof(UINT),
+                               D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+
+        D3D12_INDIRECT_ARGUMENT_DESC arg{};
+        arg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
+        const D3D12_COMMAND_SIGNATURE_DESC draw{sizeof(D3D12_DRAW_ARGUMENTS), 1, &arg, 0};
+        ThrowIfFailed(device->CreateCommandSignature(&draw, nullptr, IID_PPV_ARGS(&signature_)));
+    }
+
+    GpuBuild GpuMesher::Record(ID3D12GraphicsCommandList* cmd, const GpuMeshInput& input,
+                               bool merge, UINT capacity) {
+        if (capacity > MaxQuads) throw std::invalid_argument("Invalid GPU quad capacity");
+        GpuBuild job;
+        job.mesh = Acquire(meshes_, [&] {
+            return IndirectMesh{Buffer(device_.Get(), D3D12_HEAP_TYPE_DEFAULT, HeaderOffset + sizeof(input),
+                D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), signature_};
+        });
+        job.transfer = Acquire(transfers_, [&] {
+            return MeshTransfer{
+                Buffer(device_.Get(), D3D12_HEAP_TYPE_UPLOAD, sizeof(input), D3D12_RESOURCE_STATE_GENERIC_READ),
+                Buffer(device_.Get(), D3D12_HEAP_TYPE_READBACK, sizeof(MeshHeader), D3D12_RESOURCE_STATE_COPY_DEST)};
+        });
+
+        void* data = nullptr;
+        const D3D12_RANGE noRead{0,0};
+        auto* upload = job.transfer->upload.Get();
+        ThrowIfFailed(upload->Map(0, &noRead, &data));
+        std::memcpy(data, &input, sizeof(input));
+        upload->Unmap(0, nullptr);
+
+        // These private buffers never enter the engine state tracker. All stages
+        // run on the same direct list, before the first graphics PSO is bound.
+        auto* output = job.mesh->buffer.Get();
+        // New and retired buffers start in COMMON. The copy promotes to COPY_DEST.
+        cmd->CopyBufferRegion(output, HeaderOffset, upload, 0, sizeof(input));
+        auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(output, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        cmd->ResourceBarrier(1, &barrier);
+        cmd->SetComputeRootSignature(root_.Get());
+        cmd->SetComputeRootUnorderedAccessView(0, output->GetGPUVirtualAddress());
+        cmd->SetComputeRootUnorderedAccessView(2, mergeScratch_->GetGPUVirtualAddress());
+        const UINT settings[]{HeaderOffset, capacity, merge ? 1u : 0u};
+        cmd->SetComputeRoot32BitConstants(1, 3, settings, 0);
+        cmd->SetPipelineState(build_.Get());
+        cmd->Dispatch(VoxelChunk::Size, 6, 1);
+
+        barrier = CD3DX12_RESOURCE_BARRIER::UAV(merge ? mergeScratch_.Get() : output);
+        cmd->ResourceBarrier(1, &barrier);
+        cmd->SetPipelineState(finish_.Get());
+        cmd->Dispatch(1, 1, 1);
+        // The next chunk may reuse scratch as soon as Finish has read it.
+        if (merge) cmd->ResourceBarrier(1, &barrier);
+
+        barrier = CD3DX12_RESOURCE_BARRIER::Transition(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT |
+            D3D12_RESOURCE_STATE_COPY_SOURCE);
+        cmd->ResourceBarrier(1, &barrier);
+        cmd->CopyBufferRegion(job.transfer->readback.Get(), 0, output, HeaderOffset, sizeof(MeshHeader));
+        return job;
+    }
+
+    MeshHeader GpuBuild::ReadHeader() const {
+        void* data = nullptr;
+        const D3D12_RANGE range{0, sizeof(MeshHeader)}, noWrite{0,0};
+        auto* readback = transfer->readback.Get();
+        ThrowIfFailed(readback->Map(0, &range, &data));
+        MeshHeader result;
+        std::memcpy(&result, data, sizeof(result));
+        readback->Unmap(0, &noWrite);
+        return result;
+    }
+
+    void IndirectMesh::Draw(ID3D12GraphicsCommandList* cmd, UINT slot) const {
+        cmd->SetGraphicsRootShaderResourceView(slot, buffer->GetGPUVirtualAddress());
+        cmd->ExecuteIndirect(signature.Get(), 1, buffer.Get(), GpuMesher::HeaderOffset,
+                             buffer.Get(), GpuMesher::HeaderOffset + offsetof(MeshHeader, commands));
+    }
+}

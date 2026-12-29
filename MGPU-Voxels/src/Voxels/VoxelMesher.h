@@ -14,6 +14,8 @@ namespace Voxels {
     public:
         static GeometryGenerator::MeshData BuildCulling(const ChunkNeighbors& chunk);
         static GeometryGenerator::MeshData BuildGreedyMeshing(const ChunkNeighbors& chunk);
+        static GeometryGenerator::MeshData BuildBinaryGreedy(const ChunkNeighbors& chunk,
+                                                             bool fastUniform = true);
 
 
         static GeometryGenerator::MeshData BuildCulling(

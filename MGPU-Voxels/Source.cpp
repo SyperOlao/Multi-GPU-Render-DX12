@@ -1,6 +1,7 @@
 #include "Windows.h"
 #include "d3dApp.h"
 #include "SampleApp.h"
+#include <sstream>
 
 using namespace Common;
 
@@ -14,7 +15,15 @@ int WINAPI WinMain(const HINSTANCE hInstance, HINSTANCE prevInstance,
 
     try
     {
-        SampleApp theApp(hInstance);
+        VoxelOptions options;
+        std::istringstream args(cmdLine);
+        for (std::string arg; args >> arg;) {
+            if (arg == "--benchmark") options.benchmarkRadius = 1;
+            else if (arg == "--benchmark-large") options.benchmarkRadius = 3;
+            else if (arg == "--gpu") options.gpu = true;
+            else if (arg == "--culling") options.mode = MeshingMode::Culling;
+        }
+        SampleApp theApp(hInstance, options);
         if (!theApp.Initialize())
             return 0;
 

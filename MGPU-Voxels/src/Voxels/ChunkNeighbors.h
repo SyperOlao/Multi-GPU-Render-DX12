@@ -18,15 +18,19 @@ namespace Voxels {
         const VoxelChunk *plusZ = nullptr;
 
 
-        [[nodiscard]] bool IsSolid(const int x, const int y, const int z) const {
+        [[nodiscard]] BlockType GetBlock(int x, int y, int z) const {
             constexpr int n = VoxelChunk::Size;
-            if (x == -1) return minusX && minusX->IsSolid(n - 1, y, z);
-            if (x == n) return plusX && plusX->IsSolid(0, y, z);
-            if (y == -1) return minusY && minusY->IsSolid(x, n - 1, z);
-            if (y == n) return plusY && plusY->IsSolid(x, 0, z);
-            if (z == -1) return minusZ && minusZ->IsSolid(x, y, n - 1);
-            if (z == n) return plusZ && plusZ->IsSolid(x, y, 0);
-            return center.IsSolid(x, y, z);
+            if (x == -1 && minusX) return minusX->GetBlock(n - 1, y, z);
+            if (x == n && plusX) return plusX->GetBlock(0, y, z);
+            if (y == -1 && minusY) return minusY->GetBlock(x, n - 1, z);
+            if (y == n && plusY) return plusY->GetBlock(x, 0, z);
+            if (z == -1 && minusZ) return minusZ->GetBlock(x, y, n - 1);
+            if (z == n && plusZ) return plusZ->GetBlock(x, y, 0);
+            return center.GetBlock(x, y, z);
+        }
+
+        [[nodiscard]] bool IsSolid(int x, int y, int z) const {
+            return GetBlock(x, y, z) != BlockType::Air;
         }
     };
 }

@@ -3,6 +3,8 @@
 //
 
 #include "VoxelRenderer.h"
+#include "ChunkVisibility.h"
+#include "Profiling/RenderProbe.h"
 #include "GMesh.h"
 #include "Material.h"
 #include <algorithm>
@@ -46,29 +48,42 @@ void VoxelRenderer::Resize(Window& window) {
 }
 
 void VoxelRenderer::PrepareObjects(FrameResource& frame, const RenderScene& scene, VoxelAssets& assets) {
+    frame.mainChunks = frame.voxelDraws = 0;
+    frame.mainQuads = 0;
+    const auto frustum = CameraFrustum(*scene.camera);
     std::vector<ObjectConstants> constants;
     for (const auto& item : scene.items) {
         const auto& desc = item.renderable;
         auto version = assets.ResolveMesh(desc.mesh);
         const auto& model = version.model;
-        if (!model)
+        if (!model && !version.indirect)
             continue;
 
+        const bool voxel = version.layout == MeshLayout::VoxelQuads;
+        const bool inView = !voxel || ChunkVisible(frustum, item.world);
+        if (!inView && (!desc.castsShadow || !scene.hasShadowLight)) continue;
+        if (voxel && inView) {
+            if (version.dirtySince != Profiling::TimePoint{}) assets.ObserveMainDraw(desc.mesh);
+            ++frame.mainChunks;
+            frame.mainQuads += version.quads;
+        }
         ObjectConstants data{};
-        data.World = (item.world * model->scaleMatrix).Transpose();
+        data.World = (model ? item.world * model->scaleMatrix : item.world).Transpose();
         data.TextureTransform = item.textureTransform.Transpose();
-        for (UINT i = 0; i < model->GetMeshesCount(); ++i) {
+        const UINT count = model ? static_cast<UINT>(model->GetMeshesCount()) : 1;
+        for (UINT i = 0; i < count; ++i) {
             if (desc.materialOverride)
                 data.MaterialIndex = *desc.materialOverride;
-            else if (auto material = model->GetMeshMaterial(i))
-                data.MaterialIndex = material->GetIndex();
-            else
-                data.MaterialIndex = assets.MaterialIndex(BuiltinMaterial::Seamless);
+            else {
+                const auto material = model ? model->GetMeshMaterial(i) : nullptr;
+                data.MaterialIndex = material ? material->GetIndex() : assets.MaterialIndex(BuiltinMaterial::Seamless);
+            }
 
             const auto index = static_cast<UINT>(constants.size());
             constants.push_back(data);
             frame.draws.push_back(
-                {model, i, index, version.layout, desc.layer, desc.castsShadow, desc.writesNormals});
+                {model, i, index, version.layout, desc.layer, desc.castsShadow, desc.writesNormals, inView,
+                 version.indirect});
         }
     }
     frame.EnsureObjectCapacity(device_, static_cast<UINT>(constants.size()));
@@ -142,6 +157,8 @@ void VoxelRenderer::BindScene(const Commands& cmd, FrameResource& frame, VoxelAs
     cmd->SetRootShaderResourceView(StandardShaderSlot::MaterialData, *frame.materialBuffer);
     cmd->SetRootConstantBufferView(StandardShaderSlot::CameraData, *frame.passBuffer, pass);
     cmd->SetRootDescriptorTable(StandardShaderSlot::TexturesMap, assets.Textures());
+    constexpr UINT blockTexturesSlot = StandardShaderSlot::Count;
+    cmd->SetRootDescriptorTable(blockTexturesSlot, assets.Textures(), assets.BlockTextureIndex());
 }
 
 void VoxelRenderer::DrawLayer(const Commands& cmd, FrameResource& frame, RenderLayer layer, RenderMode mode,
@@ -151,14 +168,24 @@ void VoxelRenderer::DrawLayer(const Commands& cmd, FrameResource& frame, RenderL
     for (const auto& item : frame.draws) {
         if (item.layer != layer)
             continue;
+        // Off-camera chunks can still cast shadows into the camera frustum.
+        if (!shadow && !item.inView) continue;
         if (shadow && !item.castsShadow)
             continue;
         if (normals && !item.writesNormals)
             continue;
-        const bool outlines = grid && item.layout == MeshLayout::VoxelQuads;
-        cmd->SetPipelineState(outlines ? pipelines_.VoxelGrid() : pipelines_.Get(mode));
+        if (item.layout == MeshLayout::VoxelQuads) ++frame.voxelDraws;
+        const bool voxelSurface = mode == RenderMode::Opaque && item.layout == MeshLayout::VoxelQuads;
+        auto& pipeline = item.indirect ? pipelines_.Indirect(mode, grid)
+                       : voxelSurface ? pipelines_.VoxelSurface(grid) : pipelines_.Get(mode);
+        cmd->SetPipelineState(pipeline);
         cmd->SetRootConstantBufferView(StandardShaderSlot::ObjectData, *frame.objectBuffer, item.objectIndex);
-        item.model->GetMesh(item.submesh)->Draw(cmd);
+        if (item.indirect) {
+            cmd->SetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            item.indirect->Draw(cmd->GetGraphicsCommandList().Get(), StandardShaderSlot::Count + 1);
+        } else {
+            item.model->GetMesh(item.submesh)->Draw(cmd);
+        }
     }
 }
 
@@ -174,7 +201,7 @@ void VoxelRenderer::RecordShadow(const Commands& cmd, FrameResource& frame, Voxe
     cmd->FlushResourceBarriers();
 }
 
-void VoxelRenderer::RecordNormalsAndSsao(const Commands& cmd, FrameResource& frame, VoxelAssets& assets) const {
+void VoxelRenderer::RecordNormals(const Commands& cmd, FrameResource& frame, VoxelAssets& assets) const {
     auto& ao = *targets_.ssao;
     cmd->SetViewports(&targets_.viewport, 1);
     cmd->SetScissorRects(&targets_.rect, 1);
@@ -191,7 +218,6 @@ void VoxelRenderer::RecordNormalsAndSsao(const Commands& cmd, FrameResource& fra
     cmd->TransitionBarrier(ao.NormalMap(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     cmd->TransitionBarrier(ao.NormalDepthMap(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     cmd->FlushResourceBarriers();
-    ao.ComputeSsao(cmd, frame.ssaoBuffer, 3);
 }
 
 void VoxelRenderer::RecordMain(const Commands& cmd, FrameResource& frame, VoxelAssets& assets,
@@ -243,15 +269,23 @@ void VoxelRenderer::RecordOutput(const Commands& cmd, Window& window) {
     cmd->SetDescriptorsHeap(targets_.ssaa->GetSRV());
     cmd->SetRootDescriptorTable(StandardShaderSlot::AmbientMap, targets_.ssaa->GetSRV());
     quad_->Draw(cmd);
-    cmd->TransitionBarrier(buffer, D3D12_RESOURCE_STATE_PRESENT);
-    cmd->FlushResourceBarriers();
 }
 
 void VoxelRenderer::RecordFrame(const Commands& cmd, FrameResource& frame, VoxelAssets& assets,
-                                Window& window, const DebugOptions& debug) {
+                                Window& window, const DebugOptions& debug, Profiling::RenderProbe* probe) {
+    using Profiling::Pass;
+    if (probe) probe->Start(Pass::Shadows);
     RecordShadow(cmd, frame, assets);
-    RecordNormalsAndSsao(cmd, frame, assets);
+    if (probe) probe->Start(Pass::Normals);
+    RecordNormals(cmd, frame, assets);
+    if (probe) probe->Start(Pass::Ssao);
+    targets_.ssao->ComputeSsao(cmd, frame.ssaoBuffer, 3);
+    if (probe) probe->Start(Pass::Main);
     RecordMain(cmd, frame, assets, debug);
+    if (probe) probe->Start(Pass::Output);
     RecordOutput(cmd, window);
+    if (probe) probe->Finish();
+    cmd->TransitionBarrier(window.GetCurrentBackBuffer(), D3D12_RESOURCE_STATE_PRESENT);
+    cmd->FlushResourceBarriers();
 }
 }

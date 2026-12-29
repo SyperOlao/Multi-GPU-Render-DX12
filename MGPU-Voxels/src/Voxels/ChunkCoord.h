@@ -13,6 +13,10 @@ namespace Voxels {
     struct ChunkCoord {
         int x, y, z;
 
+        bool operator==(const ChunkCoord& b) const {
+            return x == b.x && y == b.y && z == b.z;
+        }
+
         bool operator<(const ChunkCoord& b) const {
             return std::tie(x, y, z) < std::tie(b.x, b.y, b.z);
         }
