@@ -86,6 +86,7 @@ namespace {
         sample.frameMs = 5.4;
         sample.gpu = PassTimes{1, 2, 3, 4, 5, 6};
         sample.metrics.workers.count = 1;
+        sample.metrics.generation = {123, 8, 0, 3, 2, true};
         sample.metrics.workers.intervalMs = 10;
         sample.metrics.workers.busyMs = sample.metrics.workers.threadMs[0] = 4;
         sample.firstDraw = {2, 14, 9};
@@ -97,8 +98,10 @@ namespace {
         std::getline(csv, first);
         std::getline(csv, second);
         auto columns = [](const auto& line) { return std::count(line.begin(), line.end(), ',') + 1; };
-        Check(columns(header) == 67 && columns(first) == columns(header) && columns(second) == columns(header),
+        Check(columns(header) == 73 && columns(first) == columns(header) && columns(second) == columns(header),
               "CSV width");
+        Check(header.find("generation_pending,generation_in_flight") != std::string::npos &&
+              second.find(",123,8,0,3,2,1") != std::string::npos, "Terrain counters");
         Check(first.find("41,0,0,0,,") == 0 && first.find(",,,,,,,,") != std::string::npos, "missing data");
         Check(second.find(",40.000000,40.000000,,,,") != std::string::npos, "worker utilization");
         Check(second.find(",2,7.000000,9.000000,,,4294967297,,0,") != std::string::npos, "latency / memory");

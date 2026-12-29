@@ -9,6 +9,7 @@
 #include "Enums.h"
 #include "Profiling/FrameMetrics.h"
 #include <utility>
+#include <string>
 #include "Scene/ISceneModule.h"
 #include "Scene/RenderScene.h"
 #include "Voxels/ChunkCoord.h"
@@ -31,8 +32,10 @@ namespace Common {
 
     class VoxelModule final : public ISceneModule {
     public:
-        explicit VoxelModule(MeshingMode mode, int radius = 1);
-        bool Idle() const { return world_.DirtyCount() == 0 && scheduler_.Idle(); }
+        VoxelModule(MeshingMode mode, int radius, const Voxels::WorldConfig& config);
+        bool Idle() const {
+            return !syncNeeded_ && !publishing_ && !world_.DirtyCount() && scheduler_.Idle() && terrain_.Idle();
+        }
         VoxelTimings TakeTimings() { return std::exchange(timings_, {}); }
 
         void BeginMetrics(Profiling::FrameMetrics* metrics);
@@ -42,23 +45,43 @@ namespace Common {
         void Detach(Scene &, VoxelAssets &) override;
 
         void SetBlock(int x, int y, int z, bool solid);
-        void SelectBlock(Voxels::BlockType type) { selected_ = type; }
+        void SelectBlock(Voxels::BlockType type) {
+            if (static_cast<unsigned>(type) < Voxels::BlockCount && Voxels::Definition(type).placeable)
+                selected_ = type;
+        }
+        Voxels::BlockType SelectedBlock() const { return selected_; }
         void SetMeshingMode(MeshingMode mode);
         void ToggleMeshingMode();
         void ToggleGpuMeshing();
         const char* MesherName() const;
+        std::wstring SurfaceStatus(const Scene& scene) const;
+        bool HasBiomeMaps() const {
+            return pattern_ == ChunkPattern::Terrain &&
+                   terrain_.Config().world.generatorVersion == Voxels::WorldSettings::BiomeVersion;
+        }
         void Fill(ChunkPattern pattern);
+        void OpenWorld(const Voxels::WorldConfig& config);
+        void ResetEdits();
         void ToggleStreaming();
         void CollectMeshes(VoxelAssets& assets);
         void EditAt(const Scene &scene, const CameraView &view,
                     int x, int y, int width, int height, bool place);
 
     private:
+        static constexpr unsigned GpuBuildsPerFrame = 4;
+        static constexpr unsigned EmptySlotsPerFrame = 16;
+        void Edit(Voxels::Cell cell, Voxels::BlockType type);
+        MeshId StageMesh(VoxelAssets& assets, Voxels::ChunkCoord c);
+        void UpdateOrigin(Scene& scene);
         void SyncObjects(Scene& scene, VoxelAssets& assets);
+        void UpdateShadows(Scene& scene) const;
         void UpdateWindow(Scene& scene);
         int radius_;
+        int cameraOffsetY_ = 0;
         bool streaming_ = false;
         bool syncNeeded_ = false;
+        bool publishing_ = false;
+        Voxels::Cell origin_{}, shownLo_{}, shownHi_{};
         ChunkPattern pattern_ = ChunkPattern::Terrain;
         Voxels::TerrainStream terrain_;
         Voxels::MeshScheduler scheduler_;
@@ -66,6 +89,7 @@ namespace Common {
         VoxelTimings timings_;
         Profiling::FrameMetrics* metrics_ = nullptr;
         std::map<Voxels::ChunkCoord, ChunkRenderData> renderData_;
+        std::map<Voxels::ChunkCoord, MeshId> staged_;
         MeshingMode mode_;
         bool gpuMeshing_ = false;
         Voxels::BlockType selected_ = Voxels::BlockType::Grass;

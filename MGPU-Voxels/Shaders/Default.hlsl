@@ -2,6 +2,37 @@
 
 #ifdef VOXEL
 Texture2DArray blockTextures : register(t0, space2);
+cbuffer TerrainColumns : register(b2, space2)
+{
+    uint4 columnMap[64];
+};
+
+float3 TerrainColor(uint mode, uint column)
+{
+    float height = (column & 255u) / 255.0f;
+    float temperature = ((column >> 8u) & 255u) / 255.0f;
+    float humidity = ((column >> 16u) & 255u) / 255.0f;
+    uint biome = (column >> 24u) & 3u;
+    if (mode == 3u) {
+        float3 water = float3(0.018, 0.075, 0.23);
+        float3 coast = float3(0.05, 0.55, 0.39);
+        float3 hill = float3(0.91, 0.62, 0.16);
+        if (height < 0.5) return lerp(water, coast, smoothstep(0.37, 0.5, height));
+        if (height < 0.7) return lerp(coast, hill, (height - 0.5) / 0.2);
+        return lerp(hill, float3(1,1,1), smoothstep(0.7, 0.95, height));
+    }
+    if (mode == 4u) {
+        float3 mid = float3(1,0.84,0.46);
+        return temperature < 0.5 ? lerp(float3(0.025,0.21,0.91),mid,temperature*2)
+                                 : lerp(mid,float3(0.85,0.028,0.01),temperature*2-1);
+    }
+    if (mode == 5u)
+        return lerp(float3(0.95,0.64,0.19),float3(0.005,0.10,0.66),humidity);
+    if (biome == 0u) return float3(0.44,0.76,0.11);
+    if (biome == 1u) return float3(0.01,0.24,0.10);
+    if (biome == 2u) return float3(0.97,0.49,0.10);
+    return float3(0.77,0.86,1);
+}
 #endif
 
 struct VertexIn
@@ -77,6 +108,17 @@ float4 PS(VertexOut pin) : SV_Target
     float roughness = matData.Roughness;
     pin.NormalW = normalize(pin.NormalW);
 #ifdef VOXEL
+    if (worldBuffer.debugMap >= 3.0f) {
+        // Pick the owning voxel on a side face, including a merged multi-cell quad.
+        float2 local = pin.PosW.xz - objectBuffer.World[3].xz - pin.NormalW.xz * 0.01f;
+        uint2 cell = (uint2)clamp(floor(local + 0.5f), 0.0f, 15.0f);
+        uint index = cell.x * 16u + cell.y;
+        uint column = columnMap[index / 4u][index % 4u];
+        if ((column & 0x80000000u) != 0u) {
+            float shade = 0.68f + 0.32f * saturate(dot(pin.NormalW, float3(0.5,1,0.25)));
+            return float4(TerrainColor((uint)worldBuffer.debugMap, column) * shade, 1.0f);
+        }
+    }
     diffuseAlbedo *= blockTextures.Sample(gsamAnisotropicWrap, float3(pin.TexC, pin.Layer));
     float3 bumpedNormalW = pin.NormalW;
     float shininess = 0.1f;

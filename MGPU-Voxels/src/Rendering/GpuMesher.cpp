@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 
 namespace Voxels {
     using namespace PEPEngine::Utils;
@@ -22,6 +23,22 @@ namespace Voxels {
     }
 
     namespace {
+        // One DWORD per global ID. Pad the array for HLSL uint4 indexing.
+        constexpr UINT TableWords = (BlockCount + 3u) & ~3u;
+        constexpr UINT SettingWords = 4 + TableWords;
+        static_assert(SettingWords + 4 <= D3D12_MAX_ROOT_COST); // Two root UAVs.
+        static_assert(MaterialCount * 16 * sizeof(UINT) <= 32 * 1024);
+        static_assert(MaterialCount <= 256 && TileCount <= 256);
+        constexpr auto BlockTable = [] {
+            std::array<UINT, TableWords> data{};
+            for (const auto& b : Blocks) {
+                data[static_cast<unsigned>(b.id)] =
+                    static_cast<UINT>(b.side) | (static_cast<UINT>(b.top) << 8) |
+                    (static_cast<UINT>(b.bottom) << 16) | (static_cast<UINT>(b.surface) << 24);
+            }
+            return data;
+        }();
+
         // All owners are on the render thread. A pool-only reference means
         // neither the submission FIFO nor any live slot or frame needs it.
         template<class T, class Factory>
@@ -45,16 +62,18 @@ namespace Voxels {
     GpuMesher::GpuMesher(ID3D12Device* device) : device_(device) {
         CD3DX12_ROOT_PARAMETER params[3];
         params[0].InitAsUnorderedAccessView(0);
-        params[1].InitAsConstants(3, 0);
+        params[1].InitAsConstants(SettingWords, 0);
         params[2].InitAsUnorderedAccessView(1);
         const CD3DX12_ROOT_SIGNATURE_DESC desc(3, params);
         ComPtr<ID3DBlob> blob;
         ThrowIfFailed(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr));
         ThrowIfFailed(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
                                                   IID_PPV_ARGS(&root_)));
+        const auto count = std::to_string(MaterialCount);
+        const D3D_SHADER_MACRO defines[] = {{"VOXEL_MATERIALS", count.c_str()}, {nullptr, nullptr}};
         const auto pipeline = [&](const char* entry, ComPtr<ID3D12PipelineState>& pso) {
             ComPtr<ID3DBlob> code, error;
-            const auto hr = D3DCompileFromFile(L"Shaders\\VoxelMeshing.hlsl", nullptr,
+            const auto hr = D3DCompileFromFile(L"Shaders\\VoxelMeshing.hlsl", defines,
                 D3D_COMPILE_STANDARD_FILE_INCLUDE, entry, "cs_5_1", D3DCOMPILE_ENABLE_STRICTNESS, 0, &code, &error);
             if (error) OutputDebugStringA(static_cast<const char*>(error->GetBufferPointer()));
             ThrowIfFailed(hr);
@@ -69,9 +88,7 @@ namespace Voxels {
         // One count and at most one quad per cell in each (face, slice, material)
         // partition. Only the two dispatches use this buffer, in direct queue order.
         constexpr UINT side = VoxelChunk::Size;
-        constexpr UINT materials = static_cast<UINT>(BlockType::Stone);
-        static_assert(materials == 3, "Keep the row masks and partitions in VoxelMeshing.hlsl in sync");
-        constexpr UINT partitions = 6 * side * materials;
+        constexpr UINT partitions = 6 * side * MaterialCount;
         mergeScratch_ = Buffer(device, D3D12_HEAP_TYPE_DEFAULT, partitions * (1 + side*side) * sizeof(UINT),
                                D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
 
@@ -113,8 +130,9 @@ namespace Voxels {
         cmd->SetComputeRootSignature(root_.Get());
         cmd->SetComputeRootUnorderedAccessView(0, output->GetGPUVirtualAddress());
         cmd->SetComputeRootUnorderedAccessView(2, mergeScratch_->GetGPUVirtualAddress());
-        const UINT settings[]{HeaderOffset, capacity, merge ? 1u : 0u};
-        cmd->SetComputeRoot32BitConstants(1, 3, settings, 0);
+        const UINT settings[]{HeaderOffset, capacity, merge ? 1u : 0u, 0u};
+        cmd->SetComputeRoot32BitConstants(1, 4, settings, 0);
+        cmd->SetComputeRoot32BitConstants(1, TableWords, BlockTable.data(), 4);
         cmd->SetPipelineState(build_.Get());
         cmd->Dispatch(VoxelChunk::Size, 6, 1);
 

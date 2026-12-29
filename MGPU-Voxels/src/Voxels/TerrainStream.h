@@ -1,31 +1,73 @@
 #pragma once
-#include "VoxelTerrain.h"
+#include "GenerationQueue.h"
+#include <chrono>
+#include <map>
+#include <vector>
 
 namespace Voxels {
-    // Only manual changes survive eviction, not whole chunks or meshes.
+    enum class CellStatus { Ready, Pending, Unloaded, OutsideWorld };
+    struct CellSample {
+        CellStatus status;
+        std::optional<BlockType> block;
+    };
+
     class TerrainStream {
     public:
-        bool Edit(VoxelWorld& world, Cell p, BlockType type) {
-            if (!world.SetBlock(p, type)) return false;
-            const auto [c, local] = Locate(p);
-            edits_[c][{local.x, local.y, local.z}] = type;
-            return true;
-        }
+        static constexpr unsigned StartsPerFrame = 12;
+        static constexpr unsigned PrefetchPerFrame = 4;
+        static constexpr unsigned ResultsPerFrame = 12;
+        static constexpr auto ApplyBudget = std::chrono::microseconds(1000);
+        struct Stats {
+            unsigned started = 0, prefetched = 0, applied = 0, stale = 0;
+        };
 
-        void ClearEdits() { edits_.clear(); }
+        explicit TerrainStream(const WorldConfig& config = {},
+                               GenerationQueue::Generator generator = VoxelTerrain::GenerateChunk,
+                               unsigned workers = GenerationQueue::MaxWorkers)
+            : config_(config), queue_(std::move(generator), workers) { config_.Validate(); }
 
-        void Move(VoxelWorld& world, ChunkCoord first, ChunkCoord last) const {
-            for (const auto c : world.Resize(first, last)) {
-                VoxelTerrain::FillChunk(world, c, VoxelTerrain::DefaultSeed);
-                const auto it = edits_.find(c);
-                if (it == edits_.end()) continue;
-                const auto base = FirstCell(c);
-                for (const auto& [p, type] : it->second)
-                    world.SetBlock({base.x + p[0], base.y + p[1], base.z + p[2]}, type);
-            }
-        }
+        const WorldConfig& Config() const { return config_; }
+        ChunkWindow Window(ChunkCoord camera, int padding = 0) const;
+        CellSample Sample(const VoxelWorld& world, Cell p) const;
+        void Open(VoxelWorld& world, const WorldConfig& config);
+        bool Edit(VoxelWorld& world, Cell p, BlockType type);
+        void ClearEdits() { edits_.erase(config_.world); }
+        void Cancel(VoxelWorld& world);
+        void Reload(VoxelWorld& world);
+
+        // These calls only plan work and promote cached blocks. Pump never waits for a job.
+        void Move(VoxelWorld& world, ChunkCoord first, ChunkCoord last);
+        unsigned Follow(VoxelWorld& world, ChunkCoord camera,
+                        const std::function<bool(ChunkCoord)>& visible = {});
+        Stats Pump(VoxelWorld& world, bool uploadsFull = false, bool prefetch = true);
+        std::size_t Pending() const { return requests_.size(); }
+        unsigned ActivePending() const { return activePending_; }
+        unsigned InFlight() const { return queue_.Outstanding(); }
+        bool Idle() const { return requests_.empty() && !InFlight(); }
+        std::size_t Cached() const { return cache_.size(); }
+        std::shared_ptr<const SurfaceTile> Columns(ChunkCoord c) const;
+        std::size_t SurfaceCount() const { return surfaces_.size(); }
 
     private:
-        std::map<ChunkCoord, std::map<std::array<int, 3>, BlockType>> edits_;
+        struct Request {
+            ChunkTicket ticket;
+            bool submitted = false;
+            std::optional<Cell> edit;
+        };
+        void RequestChunk(const VoxelWorld& world, ChunkCoord c);
+        unsigned Resize(VoxelWorld& world, ChunkWindow active, ChunkWindow outer);
+        GenerationQueue::Job Snapshot(const Request& request) const;
+
+        WorldConfig config_;
+        using Changes = std::map<ChunkCoord, std::map<int, BlockType>>;
+        std::map<WorldSettings, Changes> edits_;
+        std::optional<ChunkCoord> previous_;
+        std::map<ChunkCoord, VoxelChunk> cache_;
+        std::map<std::pair<int,int>, std::shared_ptr<const SurfaceTile>> surfaces_;
+        std::map<ChunkCoord, Request> requests_;
+        std::vector<ChunkCoord> waiting_; // Highest priority at the back.
+        std::uint64_t generation_ = 0;
+        unsigned activePending_ = 0;
+        GenerationQueue queue_;
     };
 }

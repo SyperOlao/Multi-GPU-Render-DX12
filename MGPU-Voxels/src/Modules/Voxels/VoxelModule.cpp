@@ -4,6 +4,7 @@
 
 #include "VoxelModule.h"
 #include "Scene/Scene.h"
+#include "Rendering/ChunkVisibility.h"
 #include "Assets/VoxelAssets.h"
 #include <cmath>
 #include "Transform.h"
@@ -18,8 +19,8 @@ namespace Common {
     using Clock = std::chrono::steady_clock;
     using Milliseconds = std::chrono::duration<double, std::milli>;
 
-    VoxelModule::VoxelModule(const MeshingMode mode, int radius)
-        : radius_(radius), world_({-radius, 0, -radius}, {radius-1, 0, radius-1}), mode_(mode) {
+    VoxelModule::VoxelModule(const MeshingMode mode, int radius, const Voxels::WorldConfig& config)
+        : radius_(radius), terrain_(config), world_({-radius, 0, -radius}, {radius-1, 0, radius-1}), mode_(mode) {
     }
 
     void VoxelModule::BeginMetrics(Profiling::FrameMetrics* metrics) {
@@ -38,16 +39,30 @@ namespace Common {
         metrics_->workers = scheduler_.SampleWorkers();
     }
 
-    void VoxelModule::Attach(Scene &scene, VoxelAssets &assets) {
+    void VoxelModule::Attach(Scene &, VoxelAssets &) {
         Fill(ChunkPattern::Terrain);
         world_.MarkAllDirty();
-        SyncObjects(scene, assets);
     }
 
+    MeshId VoxelModule::StageMesh(VoxelAssets& assets, Voxels::ChunkCoord c) {
+        auto& next = staged_[c];
+        if (next) assets.RemoveMesh(next);
+        next = assets.CreateMeshSlot();
+        return next;
+    }
+
+    void VoxelModule::UpdateShadows(Scene& scene) const {
+        if (terrain_.Config().stage6 && !streaming_)
+            scene.SetShadowBounds({RelativePosition({}, origin_), 175.f});
+        else
+            scene.SetShadowBounds(WindowShadow(shownLo_, shownHi_, origin_));
+    }
+
+    // Slot IDs in the scene remain immutable until every affected neighbor has
+    // finished building and the graphics fence has released the whole batch.
     void VoxelModule::SyncObjects(Scene& scene, VoxelAssets& assets) {
-        syncNeeded_ = false;
         for (auto it = renderData_.begin(); it != renderData_.end();) {
-            if (world_.Revision(it->first)) {
+            if (world_.Bounds().Contains(it->first)) {
                 ++it;
                 continue;
             }
@@ -55,28 +70,50 @@ namespace Common {
             assets.RemoveMesh(it->second.mesh);
             it = renderData_.erase(it);
         }
-        for (const auto &pair: world_.Chunks()) {
-            const auto c = pair.first;
-            if (renderData_.count(c)) continue;
-            const auto base = Voxels::FirstCell(c);
-            auto object = MakeSceneObject(ObjectKind::Chunk);
-            object->GetTransform()->SetPosition({
-                static_cast<float>(base.x),
-                static_cast<float>(base.y),
-                static_cast<float>(base.z)
-            });
-
-            auto& item = renderData_.try_emplace(c).first->second;
-            item.mesh = assets.CreateMeshSlot();
-            item.entity = scene.AddObject(std::move(object));
-            scene.SetRenderable(item.entity, {
-                                    item.mesh, assets.MaterialIndex(BuiltinMaterial::Seamless)
-                                });
+        for (const auto& [c, mesh] : staged_) {
+            auto& item = renderData_[c];
+            if (item.mesh) assets.RemoveMesh(item.mesh);
+            if (!item.entity) {
+                auto object = MakeSceneObject(ObjectKind::Chunk);
+                object->GetTransform()->SetPosition(RelativePosition(Voxels::FirstCell(c), origin_));
+                item.entity = scene.AddObject(std::move(object));
+            }
+            item.mesh = mesh;
+            RenderableDesc desc{mesh, assets.MaterialIndex(BuiltinMaterial::Seamless)};
+            if (HasBiomeMaps()) desc.surface = terrain_.Columns(c);
+            scene.SetRenderable(item.entity, std::move(desc));
         }
+        staged_.clear();
+        publishing_ = false;
+        shownLo_ = world_.MinCell();
+        shownHi_ = world_.EndCell();
+        if (pattern_ == ChunkPattern::Terrain) {
+            shownLo_.y = std::max(shownLo_.y, terrain_.Config().world.minY);
+            shownHi_.y = std::min(shownHi_.y, terrain_.Config().world.maxY + 1);
+        }
+        UpdateShadows(scene);
     }
 
     void VoxelModule::SetBlock(const int x, const int y, const int z, const bool solid) {
-        terrain_.Edit(world_, {x, y, z}, solid ? Voxels::BlockType::Grass : Voxels::BlockType::Air);
+        Edit({x, y, z}, solid ? Voxels::BlockType::Grass : Voxels::BlockType::Air);
+    }
+
+    void VoxelModule::Edit(Voxels::Cell cell, Voxels::BlockType type) {
+        if (pattern_ == ChunkPattern::Terrain) terrain_.Edit(world_, cell, type);
+        else if (world_.SetBlock(cell, type)) world_.PrioritizeEdit(cell);
+    }
+
+    void VoxelModule::OpenWorld(const Voxels::WorldConfig& config) {
+        const auto start = Clock::now();
+        terrain_.Open(world_, config);
+        pattern_ = ChunkPattern::Terrain;
+        syncNeeded_ = true;
+        timings_.generationMs += Milliseconds(Clock::now()-start).count();
+    }
+
+    void VoxelModule::ResetEdits() {
+        terrain_.ClearEdits();
+        Fill(ChunkPattern::Terrain);
     }
 
     void VoxelModule::SetMeshingMode(const MeshingMode mode) {
@@ -93,35 +130,110 @@ namespace Common {
         syncNeeded_ = true;
     }
 
+    void VoxelModule::UpdateOrigin(Scene& scene) {
+        const auto camera = scene.ActiveCamera();
+        if (!camera) return;
+        const auto tr = camera->gameObject->GetTransform();
+        const int offset = pattern_ == ChunkPattern::Terrain
+            ? terrain_.Config().world.seaLevel - Voxels::WorldSettings{}.seaLevel : 0;
+        const bool changed = cameraOffsetY_ != offset;
+        if (changed) {
+            tr->AdjustPosition(0.f, static_cast<float>(offset - cameraOffsetY_), 0.f);
+            cameraOffsetY_ = offset;
+        }
+
+        const auto pos = tr->GetWorldPosition();
+        if (std::max({std::abs(pos.x), std::abs(pos.y), std::abs(pos.z)}) >= 128.f) {
+            const auto next = Voxels::FirstCell(CameraChunk(pos, origin_));
+            tr->AdjustPosition(RelativePosition(origin_, next));
+            origin_ = next;
+            for (const auto& [c, item] : renderData_)
+                scene.FindObject(item.entity)->GetTransform()->SetPosition(RelativePosition(Voxels::FirstCell(c), origin_));
+            if (!renderData_.empty()) UpdateShadows(scene);
+        } else if (!changed) return;
+
+        // Refresh only the view matrix. Replaying the controller would move the camera twice.
+        std::shared_ptr<Component> view = camera;
+        view->Update();
+    }
+
     void VoxelModule::UpdateWindow(Scene& scene) {
-        Voxels::ChunkCoord first{-radius_, 0, -radius_}, last{radius_-1, 0, radius_-1};
+        if (pattern_ != ChunkPattern::Terrain) return;
+        const auto start = Clock::now();
         if (streaming_) {
             const auto camera = scene.ActiveCamera();
             if (!camera) return;
             const auto pos = camera->gameObject->GetTransform()->GetWorldPosition();
-            const auto index = [](float p) { return Voxels::ChunkIndex(static_cast<int>(std::floor(p + 0.5f))); };
-            const int x = index(pos.x), z = index(pos.z);
-            constexpr int range = 3;
-            first = {x-range, 0, z-range};
-            last = {x+range, 0, z+range};
+            const auto center = CameraChunk(pos, origin_);
+            const auto active = terrain_.Window(center);
+            if (!syncNeeded_ && active == world_.Bounds()) return;
+            // Finish a nearby window while the camera is inside it. A jump past
+            // that window supersedes it immediately, without queuing a history of moves.
+            if (!syncNeeded_ && publishing_ && world_.Bounds().Contains(center)) return;
+            const auto frustum = CameraFrustum({camera->GetViewMatrix(), camera->GetProjectionMatrix()});
+            terrain_.Follow(world_, center, [&](Voxels::ChunkCoord c) {
+                return ChunkVisible(frustum, Matrix::CreateTranslation(RelativePosition(Voxels::FirstCell(c), origin_)));
+            });
+        } else {
+            const auto& w = terrain_.Config().world;
+            const int y = Voxels::ChunkIndex(w.seaLevel);
+            int low = y, high = y;
+            if (HasBiomeMaps()) {
+                // The four fixed X/Z tiles also need the summits. V2 lowlands
+                // descend by at most a quarter of the amplitude.
+                low = std::max(y-4,Voxels::ChunkIndex(w.seaLevel-(w.amplitude+3)/4));
+                high = std::min(y+4,Voxels::ChunkIndex(w.seaLevel+w.amplitude));
+            }
+            terrain_.Move(world_, {-radius_, low, -radius_}, {radius_-1, high, radius_-1});
         }
-        if (!syncNeeded_ && first == world_.Chunks().begin()->first) return;
-        const auto start = Clock::now();
-        terrain_.Move(world_, first, last);
         timings_.generationMs += Milliseconds(Clock::now()-start).count();
         syncNeeded_ = true;
     }
 
     void VoxelModule::Update(Scene& scene, VoxelAssets &assets, float) {
+        if (publishing_ && !syncNeeded_ && !terrain_.ActivePending() && !world_.DirtyCount() &&
+            scheduler_.Idle() && assets.Idle())
+            SyncObjects(scene, assets);
+        UpdateOrigin(scene);
         if (streaming_ || syncNeeded_) UpdateWindow(scene);
         if (syncNeeded_) {
-            const auto lo = world_.MinCell(), hi = world_.EndCell();
-            scene.SetShadowCenter(streaming_ ? Vector3{(lo.x+hi.x-1)*0.5f, 7.5f, (lo.z+hi.z-1)*0.5f}
-                                             : Vector3::Zero);
-            SyncObjects(scene, assets);
+            for (auto it = staged_.begin(); it != staged_.end();) {
+                if (world_.Bounds().Contains(it->first)) {
+                    ++it;
+                    continue;
+                }
+                assets.RemoveMesh(it->second);
+                it = staged_.erase(it);
+            }
+            syncNeeded_ = false;
+            publishing_ = true;
         }
-        if (metrics_) metrics_->dirtyBefore = static_cast<unsigned>(world_.DirtyCount());
-        if (!gpuMeshing_) {
+        const bool uploadsFull = assets.UploadsFull();
+        if (!terrain_.Idle()) {
+            const auto start = Clock::now();
+            const auto stats = terrain_.Pump(world_, uploadsFull);
+            timings_.generationMs += Milliseconds(Clock::now()-start).count();
+            if (metrics_) {
+                metrics_->generation = {static_cast<unsigned>(terrain_.Pending()), terrain_.InFlight(),
+                                        stats.started, stats.applied, stats.stale, uploadsFull};
+            }
+        }
+        const auto cancelled = scheduler_.CancelStale(world_);
+        if (metrics_) {
+            metrics_->dirtyBefore = static_cast<unsigned>(world_.DirtyCount());
+            metrics_->stale += cancelled;
+        }
+        if (world_.DirtyCount()) publishing_ = true;
+        if (streaming_) {
+            // An empty slot also replaces any old surface, without a GPU dispatch or worker.
+            for (unsigned i = 0; i < EmptySlotsPerFrame; ++i) {
+                const auto c = world_.NextDirty();
+                if (!c || !world_.Chunks().at(*c).blocks.Empty()) break;
+                StageMesh(assets, *c);
+                world_.MarkMeshQueued(*c);
+            }
+        }
+        if (!gpuMeshing_ && !uploadsFull) {
             const auto scheduled = scheduler_.Schedule(world_, mode_);
             if (metrics_) metrics_->scheduled += scheduled;
         }
@@ -134,6 +246,8 @@ namespace Common {
             if (item.mesh) assets.RemoveMesh(item.mesh);
         }
         renderData_.clear();
+        for (const auto& [c, mesh] : staged_) assets.RemoveMesh(mesh);
+        staged_.clear();
     }
 
     void VoxelModule::ToggleMeshingMode() {
@@ -152,15 +266,38 @@ namespace Common {
         return mode_ == MeshingMode::Greedy ? "CPU Greedy" : "CPU Culling";
     }
 
+    std::wstring VoxelModule::SurfaceStatus(const Scene& scene) const {
+        const auto camera = scene.ActiveCamera();
+        if (!camera || !HasBiomeMaps()) return {};
+        const auto p = CameraCell(camera->gameObject->GetTransform()->GetWorldPosition(),origin_);
+        const auto [c,local] = Voxels::Locate(p);
+        auto text = L"    X " + std::to_wstring(p.x) + L" Z " + std::to_wstring(p.z);
+        if (const auto tile = terrain_.Columns(c)) {
+            constexpr const wchar_t* names[] = {L"Plains",L"Forest",L"Desert",L"Snowy mountains"};
+            const auto& column = tile->At(local.x,local.z);
+            text += L"    Surface Y " + std::to_wstring(column.y) + L"    " +
+                    names[static_cast<unsigned>(column.biome)] + L"    T " + std::to_wstring(column.temperature) +
+                    L" H " + std::to_wstring(column.humidity);
+        }
+        return text;
+    }
+
     void VoxelModule::Fill(const ChunkPattern pattern) {
         const auto start = Clock::now();
-        terrain_.ClearEdits();
+        if ((pattern == ChunkPattern::Terrain) != (pattern_ == ChunkPattern::Terrain))
+            world_.BeginWorld();
         pattern_ = pattern;
         if (pattern == ChunkPattern::Terrain) {
-            Voxels::VoxelTerrain::Fill(world_);
+            terrain_.Reload(world_);
+            if (streaming_ || HasBiomeMaps() ||
+                cameraOffsetY_ != terrain_.Config().world.seaLevel - Voxels::WorldSettings{}.seaLevel)
+                syncNeeded_ = true;
         } else {
             // Fixed benchmark patterns use the original bounds and random traversal order.
-            if (streaming_ || syncNeeded_) {
+            terrain_.Cancel(world_);
+            if (terrain_.Config().stage6) terrain_.ClearEdits();
+            if (streaming_ || syncNeeded_ || world_.MinCell().y != 0 ||
+                world_.EndCell().y != Voxels::VoxelChunk::Size || cameraOffsetY_ != 0) {
                 streaming_ = false;
                 world_.Resize({-radius_, 0, -radius_}, {radius_-1, 0, radius_-1});
                 syncNeeded_ = true;
@@ -190,10 +327,11 @@ namespace Common {
     }
 
     void VoxelModule::CollectMeshes(VoxelAssets &assets) {
-        const auto stats = scheduler_.Collect(world_, [&](Voxels::ChunkCoord c, std::uint64_t revision,
-                                                              GeometryGenerator::MeshData&& data) {
-            assets.QueueMesh(renderData_.at(c).mesh, std::move(data), MeshLayout::VoxelQuads,
-                             [this, c, revision] { return world_.Revision(c) == revision; },
+        if (assets.UploadsFull()) return;
+        const auto stats = scheduler_.Collect(world_, [&](Voxels::ChunkTicket ticket, GeometryGenerator::MeshData&& data) {
+            const auto c = ticket.coord;
+            assets.QueueMesh(StageMesh(assets, c), std::move(data), MeshLayout::VoxelQuads,
+                             [this, ticket] { return world_.Version(ticket.coord) == ticket; },
                              metrics_ ? world_.Chunks().at(c).dirtySince : Profiling::TimePoint{});
         });
         timings_.meshMs += stats.meshMs;
@@ -201,16 +339,16 @@ namespace Common {
         if (metrics_) metrics_->stale += stats.stale;
         // Drain invalidated worker results even after switching to GPU.
         if (!gpuMeshing_ || !world_.DirtyCount()) return;
-        static_assert(sizeof(Voxels::GpuMeshInput) * Voxels::MeshScheduler::BuildsPerFrame
-                      <= Voxels::MeshScheduler::UploadBytesPerFrame);
+        using Budget = Voxels::UploadBudget;
         const auto start = Clock::now();
-        for (auto i = stats.finished; i < Voxels::MeshScheduler::BuildsPerFrame; ++i) {
+        for (unsigned i = 0; i < GpuBuildsPerFrame && i+stats.finished < Budget::PerFrame &&
+             stats.bytes + (i+1)*sizeof(Voxels::GpuMeshInput) <= Budget::BytesPerFrame; ++i) {
             const auto next = world_.NextDirty();
             if (!next) break;
             const auto c = *next;
-            const auto revision = world_.Revision(c);
-            assets.QueueGpuMesh(renderData_.at(c).mesh, world_.Neighbors(c), mode_ == MeshingMode::Greedy,
-                                [this, c, revision] { return world_.Revision(c) == revision; },
+            const auto ticket = world_.Version(c);
+            assets.QueueGpuMesh(StageMesh(assets, c), world_.Neighbors(c), mode_ == MeshingMode::Greedy,
+                                [this, ticket] { return world_.Version(ticket.coord) == ticket; },
                                 metrics_ ? world_.Chunks().at(c).dirtySince : Profiling::TimePoint{});
             if (metrics_) ++metrics_->scheduled;
             world_.MarkMeshQueued(c);
@@ -232,11 +370,15 @@ namespace Common {
         };
         const auto origin = unproject(0.0f);
         const auto direction = unproject(0.5f) - origin;
-        const auto hit = Voxels::Raycast(world_, origin, direction);
+        const auto limits = pattern_ == ChunkPattern::Terrain ? &terrain_.Config().world : nullptr;
+        const auto hit = Voxels::Raycast(world_, origin, direction, origin_, limits);
         if (!hit || (place && !hit->placement))
             return;
 
         const auto target = place ? *hit->placement : hit->block;
-        terrain_.Edit(world_, target, place ? selected_ : Voxels::BlockType::Air);
+        // A newly requested layer may already contain blocks but have no visible mesh yet.
+        if (!renderData_.count(Voxels::Locate(hit->block).chunk) ||
+            !renderData_.count(Voxels::Locate(target).chunk)) return;
+        Edit(target, place ? selected_ : Voxels::BlockType::Air);
     }
 }

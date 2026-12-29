@@ -4,15 +4,29 @@
 // The header contains DRAW, attempted quads, overflow, draw count and padding.
 RWByteAddressBuffer mesh : register(u0);
 RWByteAddressBuffer scratch : register(u1);
-static const uint Materials = 3;
-static const uint Partitions = 6 * 16 * Materials;
+static const uint Materials = VOXEL_MATERIALS;
+static const uint Slices = 6 * 16;
 static const uint PartitionBytes = (1 + 16 * 16) * 4;
 cbuffer Settings : register(b0)
 {
     uint header;
     uint capacity;
     uint mergeFaces;
+    uint padding;
+    uint4 blockTable[(VOXEL_MATERIALS + 4) / 4];
 };
+
+uint Info(uint id)
+{
+    return blockTable[id / 4][id % 4];
+}
+
+uint Layer(uint id, uint face)
+{
+    // Faces 2 and 3 are -Y and +Y. All other faces use the side tile.
+    uint shift = face == 2 ? 16 : face == 3 ? 8 : 0;
+    return (Info(id) >> shift) & 255;
+}
 
 uint Block(uint index)
 {
@@ -31,10 +45,11 @@ void EmitUnitFace(uint quad)
 // One group per oriented slice, one 16-bit row mask per material and v.
 groupshared uint rows[Materials * 16];
 
-void MergeRows(uint face, uint slice, uint layer)
+void MergeRows(uint face, uint slice, uint material)
 {
-    uint base = layer * 16;
-    uint address = ((face * 16 + slice) * Materials + layer) * PartitionBytes;
+    uint base = material * 16;
+    uint layer = Layer(material + 1, face);
+    uint address = ((face * 16 + slice) * Materials + material) * PartitionBytes;
     uint count = 0;
     // Same scan order as VoxelMesher::MergeRows. Consume only the covered
     // bits of a wider row so the remaining cells can start other rectangles.
@@ -74,15 +89,16 @@ void Build(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID, uint i : SV_G
     uint center = (p.x * 18 + p.y) * 18 + p.z;
     uint stepSize = face < 2 ? 324 : face < 4 ? 18 : 1;
     uint neighbor = (face & 1) ? center + stepSize : center - stepSize;
-    uint type = Block(neighbor) == 0 ? Block(center) : 0;
+    uint owner = Block(center);
+    uint type = (Info(owner) >> 24) > (Info(Block(neighbor)) >> 24) ? owner : 0;
 
     if (!mergeFaces)
     {
-        if (type) EmitUnitFace(PackQuad(face, slice, u, v, 1, 1, type - 1));
+        if (type) EmitUnitFace(PackQuad(face, slice, u, v, 1, 1, Layer(type, face)));
         return;
     }
 
-    if (i < Materials * 16) rows[i] = 0;
+    for (uint r = i; r < Materials * 16; r += 256) rows[r] = 0;
     GroupMemoryBarrierWithGroupSync();
     if (type) InterlockedOr(rows[(type - 1) * 16 + v], 1u << u);
     GroupMemoryBarrierWithGroupSync();
@@ -102,9 +118,10 @@ void WriteHeader(uint count)
 
 // Equal depth at a shared edge makes draw order observable in the normal
 // buffer. Compact partitions in CPU Binary Greedy order.
-groupshared uint ends[Partitions];
+// One lane per oriented slice, independent of the number of materials.
+groupshared uint ends[Slices];
 
-[numthreads(Partitions, 1, 1)]
+[numthreads(Slices, 1, 1)]
 void Finish(uint i : SV_GroupIndex)
 {
     if (!mergeFaces)
@@ -113,12 +130,14 @@ void Finish(uint i : SV_GroupIndex)
         return;
     }
 
-    uint address = i * PartitionBytes;
-    uint count = scratch.Load(address);
+    uint address = i * Materials * PartitionBytes;
+    uint count = 0;
+    [loop] for (uint m = 0; m < Materials; ++m)
+        count += scratch.Load(address + m * PartitionBytes);
     // Inclusive prefix sum. Read the previous step before any lane writes.
     ends[i] = count;
     GroupMemoryBarrierWithGroupSync();
-    [unroll] for (uint step = 1; step < Partitions; step *= 2)
+    [unroll] for (uint step = 1; step < Slices; step *= 2)
     {
         // SM5 can evaluate both branches, so keep the index in range.
         uint prior = i >= step ? ends[max(i, step) - step] : 0;
@@ -128,9 +147,15 @@ void Finish(uint i : SV_GroupIndex)
     }
 
     uint first = ends[i] - count;
-    [loop] for (uint q = 0; q < count && first + q < capacity; ++q)
-        mesh.Store((first + q) * 4, scratch.Load(address + (q + 1) * 4));
-    if (i == Partitions - 1)
+    [loop] for (uint material = 0; material < Materials; ++material)
+    {
+        uint part = address + material * PartitionBytes;
+        uint size = scratch.Load(part);
+        [loop] for (uint q = 0; q < size && first + q < capacity; ++q)
+            mesh.Store((first + q) * 4, scratch.Load(part + (q + 1) * 4));
+        first += size;
+    }
+    if (i == Slices - 1)
     {
         mesh.Store(header + 16, ends[i]);
         WriteHeader(ends[i]);

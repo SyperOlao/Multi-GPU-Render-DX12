@@ -1,5 +1,6 @@
 #pragma once
 #include "Voxels/VoxelMesher.h"
+#include "Voxels/TerrainStream.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -9,6 +10,24 @@ namespace VoxelTest {
     using namespace Voxels;
     inline void Check(bool ok, const char* message) {
         if (!ok) throw std::runtime_error(message);
+    }
+
+    // Test harness only. Production invokes Pump once per frame without polling.
+    inline unsigned FinishGeneration(TerrainStream& stream, VoxelWorld& world, bool includeRing = false) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        unsigned stale = 0;
+        while (includeRing ? !stream.Idle() : stream.ActivePending() != 0) {
+            Check(std::chrono::steady_clock::now() < deadline, "Terrain generation timed out");
+            const auto stats = stream.Pump(world, false, includeRing);
+            stale += stats.stale;
+            Check(stats.started <= TerrainStream::StartsPerFrame &&
+                  stats.prefetched <= TerrainStream::PrefetchPerFrame &&
+                  stats.applied + stats.stale <= TerrainStream::ResultsPerFrame, "Terrain frame limit");
+            Check(stream.InFlight() <= GenerationQueue::MaxJobs &&
+                  stream.InFlight() * GenerationQueue::BytesPerJob <= GenerationQueue::MaxBytes, "Terrain queue limit");
+            std::this_thread::yield();
+        }
+        return stale;
     }
 
     // Expand each rectangle to (cell, normal, texture slice) for a direct surface comparison.
@@ -37,7 +56,8 @@ namespace VoxelTest {
                         const int py = static_cast<int>(lo.y) + y;
                         const int pz = static_cast<int>(lo.z) + z;
                         const auto type = chunk.GetBlock(px, py, pz);
-                        Check(type != BlockType::Air && TextureLayer(type) == layer, "Face has wrong material or owner");
+                        Check(type != BlockType::Air && TextureLayer(type, static_cast<int>(a.Normal.y)) == layer,
+                              "Face has wrong material or owner");
                         faces.push_back({px, py, pz, static_cast<int>(a.Normal.x), static_cast<int>(a.Normal.y),
                                          static_cast<int>(a.Normal.z), layer});
                     }

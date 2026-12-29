@@ -26,10 +26,29 @@ namespace Voxels {
         Cell local;
     };
 
+    struct ChunkTicket {
+        ChunkCoord coord;
+        std::uint64_t world, generation, revision;
+
+        bool operator==(const ChunkTicket& b) const {
+            return coord == b.coord && world == b.world && generation == b.generation && revision == b.revision;
+        }
+    };
+
+    struct ChunkWindow {
+        ChunkCoord first, last; // inclusive
+
+        bool Contains(ChunkCoord c) const {
+            return c.x >= first.x && c.x <= last.x && c.y >= first.y && c.y <= last.y &&
+                   c.z >= first.z && c.z <= last.z;
+        }
+        bool operator==(const ChunkWindow& b) const { return first == b.first && last == b.last; }
+    };
+
     inline int ChunkIndex(const int p) {
         constexpr int n = VoxelChunk::Size;
-        const int q = p / n;
-        return p % n < 0 ? q - 1 : q;
+        // Floor division at negative multiples too, without negating INT_MIN.
+        return p >= 0 ? p / n : -1 - ((-1 - p) / n);
     }
 
     inline Cell FirstCell(const ChunkCoord c) {

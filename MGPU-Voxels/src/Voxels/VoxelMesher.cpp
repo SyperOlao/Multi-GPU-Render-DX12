@@ -11,7 +11,8 @@ namespace {
     // The voxel layout reads TEXCOORD1 at the tangent offset of the shared Vertex.
     // These flat faces use geometric normals, so no tangent frame is needed.
     void SetLayer(Vertex& vertex, Voxels::BlockType type) {
-        vertex.TangentU = Vector3{static_cast<float>(Voxels::TextureLayer(type)), 0.0f, 0.0f};
+        const auto layer = Voxels::TextureLayer(type, static_cast<int>(vertex.Normal.y));
+        vertex.TangentU = Vector3{static_cast<float>(layer), 0.0f, 0.0f};
     }
 
     struct FacePlane {
@@ -68,10 +69,25 @@ namespace {
     using Row = std::uint16_t;
     constexpr Row Full = 0xffff;
 
-    struct PlaneRows {
-        Row occupied[N]{};
-        Row material[3][N]{};
+    struct Occlusion {
+        Row masks[static_cast<unsigned>(Voxels::Surface::Count)][N]{};
+
+        void Add(Voxels::BlockType type, int v, Row bit) {
+            const auto rank = static_cast<unsigned>(Voxels::Definition(type).surface);
+            for (unsigned owner = 1; owner <= rank; ++owner) masks[owner][v] |= bit;
+        }
+
+        const Row* For(Voxels::BlockType owner) const {
+            return masks[static_cast<unsigned>(Voxels::Definition(owner).surface)];
+        }
     };
+
+    struct PlaneRows {
+        Occlusion occupied;
+        Row material[Voxels::MaterialCount][N]{};
+        unsigned active = 0;
+    };
+    static_assert(Voxels::MaterialCount <= 32);
 
     struct QuadRegion {
         const FacePlane* plane;
@@ -97,10 +113,10 @@ namespace {
         }
     }
 
-    void BorderRows(const Voxels::VoxelChunk* neighbor, const FacePlane& plane, int direction, Row* rows) {
+    void BorderRows(const Voxels::VoxelChunk* neighbor, const FacePlane& plane, int direction, Occlusion& rows) {
         if (!neighbor || neighbor->Empty()) return;
         if (neighbor->Uniform()) {
-            std::fill_n(rows, N, Full);
+            for (int v = 0; v < N; ++v) rows.Add(neighbor->GetBlock(0,0,0), v, Full);
             return;
         }
         int p[3];
@@ -109,8 +125,7 @@ namespace {
             p[plane.VAxis] = v;
             for (int u = 0; u < N; ++u) {
                 p[plane.UAxis] = u;
-                if (neighbor->IsSolid(p[0], p[1], p[2]))
-                    rows[v] |= static_cast<Row>(1u << u);
+                rows.Add(neighbor->GetBlock(p[0], p[1], p[2]), v, static_cast<Row>(1u << u));
             }
         }
     }
@@ -132,8 +147,8 @@ namespace Voxels {
                     for (int face = 0; face < 6; ++face) {
                         const int first = 4 * face;
                         const auto &n = box.Vertices[first].Normal;
-                        if (chunk.IsSolid(x + static_cast<int>(n.x), y + static_cast<int>(n.y),
-                                          z + static_cast<int>(n.z)))
+                        if (!VisibleFace(type, chunk.GetBlock(x + static_cast<int>(n.x), y + static_cast<int>(n.y),
+                                                              z + static_cast<int>(n.z))))
                             continue;
                         const auto base = static_cast<DWORD>(result.Vertices.size());
                         for (int i = 0; i < 4; ++i) {
@@ -186,11 +201,11 @@ namespace Voxels {
                         const auto upper = chunk.GetBlock(cell[0], cell[1], cell[2]);
 
                         // Sign selects the normal, magnitude selects the material.
-                        // A face on a chunk boundary belongs only to its solid side.
+                        // Only the owner of the interface may emit it.
                         int key = 0;
-                        if (slice > 0 && upper == BlockType::Air)
+                        if (slice > 0 && VisibleFace(lower, upper))
                             key = static_cast<int>(lower);
-                        else if (slice < size && lower == BlockType::Air)
+                        else if (slice < size && VisibleFace(upper, lower))
                             key = -static_cast<int>(upper);
                         mask[v][u] = key;
                     }
@@ -239,12 +254,15 @@ namespace Voxels {
                 for (int d : {-1, 1}) {
                     const auto* neighbor = neighbors[plane.NormalAxis][d > 0];
                     const int slice = d > 0 ? N : 0;
-                    if (!neighbor || neighbor->Empty()) {
-                        rectangles.push_back({&plane, slice, 0, 0, N, N, d * type});
-                    } else if (!neighbor->Uniform()) {
-                        Row rows[N]{};
-                        BorderRows(neighbor, plane, d, rows);
-                        for (auto& row : rows) row = static_cast<Row>(~row);
+                    const auto owner = static_cast<BlockType>(type);
+                    if (!neighbor || neighbor->Uniform()) {
+                        if (!neighbor || VisibleFace(owner, neighbor->GetBlock(0,0,0)))
+                            rectangles.push_back({&plane, slice, 0, 0, N, N, d * type});
+                    } else {
+                        Occlusion border;
+                        BorderRows(neighbor, plane, d, border);
+                        Row rows[N];
+                        for (int v = 0; v < N; ++v) rows[v] = static_cast<Row>(~border.For(owner)[v]);
                         MergeRows(rectangles, plane, slice, d * type, rows);
                     }
                 }
@@ -262,34 +280,40 @@ namespace Voxels {
                             auto& layer = planes[plane.NormalAxis][p[plane.NormalAxis]];
                             const int v = p[plane.VAxis];
                             const auto bit = static_cast<Row>(1u << p[plane.UAxis]);
-                            layer.occupied[v] |= bit;
-                            layer.material[TextureLayer(type)][v] |= bit;
+                            const auto material = static_cast<unsigned>(type) - 1;
+                            layer.occupied.Add(type, v, bit);
+                            layer.material[material][v] |= bit;
+                            layer.active |= 1u << material;
                         }
                     }
 
             for (const auto& plane : FacePlanes) {
                 const auto* layers = planes[plane.NormalAxis];
                 for (int d : {-1, 1}) {
-                    Row border[N]{};
+                    Occlusion border;
                     BorderRows(neighbors[plane.NormalAxis][d > 0], plane, d, border);
                     for (int i = 0; i < N; ++i) {
                         const int adjacent = i + d;
-                        const Row* blocked = adjacent < 0 || adjacent == N ? border : layers[adjacent].occupied;
-                        for (int m = 0; m < 3; ++m) {
+                        const auto& occlusion = adjacent < 0 || adjacent == N ? border : layers[adjacent].occupied;
+                        for (unsigned active = layers[i].active; active; active &= active - 1) {
+                            unsigned long m;
+                            _BitScanForward(&m, active);
+                            const int type = static_cast<int>(m) + 1;
+                            const auto* blocked = occlusion.For(static_cast<BlockType>(type));
                             Row rows[N];
                             Row any = 0;
                             for (int v = 0; v < N; ++v) {
                                 rows[v] = static_cast<Row>(layers[i].material[m][v] & ~blocked[v]);
                                 any |= rows[v];
                             }
-                            if (any) MergeRows(rectangles, plane, i + (d > 0), d * (m + 1), rows);
+                            if (any) MergeRows(rectangles, plane, i + (d > 0), d * type, rows);
                         }
                     }
                 }
             }
         }
 
-        // Allocate the large buffers once, including for the 12,288-quad checkerboard.
+        // Allocate the output buffers once even for a fully exposed mixed chunk.
         GeometryGenerator::MeshData mesh;
         mesh.Vertices.reserve(rectangles.size() * 4);
         mesh.Indices32.reserve(rectangles.size() * 6);

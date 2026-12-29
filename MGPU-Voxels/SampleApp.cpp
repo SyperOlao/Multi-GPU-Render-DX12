@@ -1,11 +1,24 @@
 #include "SampleApp.h"
 #include "App/BuildDemoScene.h"
+#include "App/WorldDialog.h"
 #include "GDeviceFactory.h"
 #include "Modules/Voxels/VoxelModule.h"
 #include <windowsx.h>
 #include "Window.h"
 
 namespace Common {
+    namespace {
+        const wchar_t* TerrainViewName(DebugView view) {
+            switch (view) {
+                case DebugView::Height: return L"Height";
+                case DebugView::Temperature: return L"Temperature";
+                case DebugView::Humidity: return L"Humidity";
+                case DebugView::Biome: return L"Biome";
+                default: return L"Maps";
+            }
+        }
+    }
+
     SampleApp::SampleApp(HINSTANCE instance, VoxelOptions options)
         : D3DApp(instance), options_(options) {
         mainWindowCaption = L"MGPU-Voxels";
@@ -33,9 +46,9 @@ namespace Common {
         assets_->LoadStartupTextures();
 
         auto cmd = graphics_->GetCommandList();
-        assets_->RecordStartupModels(cmd);
+        assets_->RecordStartupModels(cmd, options_.config.stage6);
         renderer_.Initialize(device, cmd, *MainWindow, *assets_);
-        voxels_ = &BuildDemoScene(modules_, AspectRatio(), benchmark_ ? options_.benchmarkRadius : 1);
+        voxels_ = &BuildDemoScene(modules_, AspectRatio(), benchmark_ ? options_.benchmarkRadius : 1, options_.config);
         voxels_->SetMeshingMode(options_.mode);
         if (options_.gpu) voxels_->ToggleGpuMeshing();
         modules_.AttachAll(scene_, *assets_);
@@ -69,6 +82,11 @@ namespace Common {
         if (elapsed < 1.0f) return;
         const auto fps = static_cast<float>(frameCount) / elapsed;
         MainWindow->SetWindowTitle(mainWindowCaption + L"    " + AnsiToWString(voxels_->MesherName()) +
+                                   (options_.config.stage6 ? L"    Stage 6" : L"    F1 World") +
+                                   L"    Seed " + std::to_wstring(options_.config.world.seed) +
+                                   (voxels_->HasBiomeMaps() ? std::wstring(L"    [M] ") + TerrainViewName(debug_.view) : L"") +
+                                   (debug_.view >= DebugView::Height ? voxels_->SurfaceStatus(scene_) : L"") +
+                                   L"    [B] " + Voxels::Definition(voxels_->SelectedBlock()).name +
                                    L"    fps: " + std::to_wstring(fps) +
                                    L"    mspf: " + std::to_wstring(1000.0f / fps));
         frameCount = 0;
@@ -98,9 +116,12 @@ namespace Common {
         auto* metrics = profiler_ ? profiler_->BeginFrame() : nullptr;
         assets_->BeginMetrics(metrics);
         voxels_->BeginMetrics(metrics);
+        // Retire finished transfers before using the upload backlog to throttle new work.
+        assets_->PublishCompletedUploads(*graphics_);
         if (benchmark_) benchmark_->Begin(*voxels_);
-        modules_.UpdateAll(scene_, *assets_, benchmark_ ? 0.0f : timer.DeltaTime());
+        // Apply this frame's camera input before choosing the streaming window.
         scene_.UpdateObjects();
+        modules_.UpdateAll(scene_, *assets_, benchmark_ ? 0.0f : timer.DeltaTime());
         camera = scene_.ActiveCamera();
         if (!camera) {
             pickCamera_.reset();
@@ -113,6 +134,7 @@ namespace Common {
         if (profiler_) profiler_->AfterAcquire();
         // Acquire can wait for a fence that also completes a mesh upload.
         assets_->PublishCompletedUploads(*graphics_);
+        if (debug_.view >= DebugView::Height && !voxels_->HasBiomeMaps()) debug_.view = DebugView::None;
         renderer_.PrepareFrame(frame, snapshot, *assets_, timer, debug_);
         pickCamera_ = snapshot.camera;
         prepared_ = &frame;
@@ -275,17 +297,44 @@ namespace Common {
                 const auto key = static_cast<unsigned char>(wParam);
                 if (benchmark_) return 0;
                 const bool repeat = (lParam & 0x40000000) != 0;
+                const bool worldDialog = !options_.config.stage6 &&
+                    (key == VK_F1 || (key == VK_F8 && (GetKeyState(VK_CONTROL) & 0x8000)));
+                if (!repeat && ready_ && voxels_ && (key == 'B' || worldDialog)) {
+                    // A modal dialog runs its own message loop. Exclude that time from camera movement.
+                    timer.Stop();
+                    // Releases while the dialog is focused go to its controls.
+                    keyboard = KeyboardDevice{};
+                    mouse = Mousepad{};
+                    if (key == 'B') {
+                        voxels_->SelectBlock(ChooseBlock(hwnd, voxels_->SelectedBlock()));
+                    } else if (key == VK_F1) {
+                        if (EditWorldConfig(hwnd, options_.config)) voxels_->OpenWorld(options_.config);
+                    } else if (MessageBoxW(hwnd, L"Reset all edits in this world, including unloaded chunks?",
+                                           L"MGPU-Voxels", MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES) {
+                        voxels_->ResetEdits();
+                    }
+                    timer.Start();
+                    pickCamera_.reset();
+                    if (profiler_) profiler_->ResetClock();
+                    return 0;
+                }
                 if (!repeat || keyboard.IsKeysAutoRepeat())
                     keyboard.OnKeyPressed(key);
                 if (!repeat && key == VK_F2)
-                    debug_.view = static_cast<DebugView>((static_cast<int>(debug_.view) + 1) % 3);
+                    debug_.view = debug_.view >= DebugView::Height ? DebugView::ShadowMap :
+                        static_cast<DebugView>((static_cast<int>(debug_.view) + 1) % 3);
                 if (!repeat && key == VK_F3)
                     debug_.showVoxelGrid = !debug_.showVoxelGrid;
                 if (!repeat && ready_ && voxels_) {
+                    if (key >= '1' && key <= '9' && static_cast<unsigned>(key - '1') < Voxels::PlaceableBlocks.size())
+                        voxels_->SelectBlock(Voxels::PlaceableBlocks[key - '1']);
                     switch (key) {
-                        case '1': voxels_->SelectBlock(Voxels::BlockType::Grass); break;
-                        case '2': voxels_->SelectBlock(Voxels::BlockType::Dirt); break;
-                        case '3': voxels_->SelectBlock(Voxels::BlockType::Stone); break;
+                        case 'M':
+                            if (voxels_->HasBiomeMaps())
+                                debug_.view = debug_.view < DebugView::Height ? DebugView::Height :
+                                    debug_.view == DebugView::Biome ? DebugView::None :
+                                    static_cast<DebugView>(static_cast<int>(debug_.view)+1);
+                            break;
                         case 'G': voxels_->ToggleGpuMeshing(); break;
                         case VK_F4: voxels_->ToggleMeshingMode(); break;
                         case VK_F5: voxels_->Fill(ChunkPattern::Full); break;

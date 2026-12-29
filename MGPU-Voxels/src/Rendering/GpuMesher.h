@@ -43,9 +43,9 @@ namespace Voxels {
 
     class GpuMesher {
     public:
-        // A 16-cell line has at most 16 exposed faces along its axis, even
-        // with air at both ends. There are 16^2 lines per axis.
-        static constexpr UINT MaxQuads = 3 * VoxelChunk::Volume;
+        // One owner per interface. Alternating opaque and water cells expose
+        // all 17 interfaces along a 16-cell line, including both ends.
+        static constexpr UINT MaxQuads = 3 * (VoxelChunk::Size + 1) * VoxelChunk::Size * VoxelChunk::Size;
         static constexpr UINT HeaderOffset = MaxQuads * sizeof(UINT);
 
         explicit GpuMesher(ID3D12Device* device);

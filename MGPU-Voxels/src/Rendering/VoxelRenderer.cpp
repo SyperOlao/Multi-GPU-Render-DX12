@@ -52,6 +52,7 @@ void VoxelRenderer::PrepareObjects(FrameResource& frame, const RenderScene& scen
     frame.mainQuads = 0;
     const auto frustum = CameraFrustum(*scene.camera);
     std::vector<ObjectConstants> constants;
+    std::vector<const Voxels::SurfaceTile*> columns;
     for (const auto& item : scene.items) {
         const auto& desc = item.renderable;
         auto version = assets.ResolveMesh(desc.mesh);
@@ -81,14 +82,22 @@ void VoxelRenderer::PrepareObjects(FrameResource& frame, const RenderScene& scen
 
             const auto index = static_cast<UINT>(constants.size());
             constants.push_back(data);
+            if (frame.showColumns) columns.push_back(inView ? desc.surface.get() : nullptr);
             frame.draws.push_back(
                 {model, i, index, version.layout, desc.layer, desc.castsShadow, desc.writesNormals, inView,
                  version.indirect});
         }
     }
     frame.EnsureObjectCapacity(device_, static_cast<UINT>(constants.size()));
-    for (UINT i = 0; i < constants.size(); ++i)
+    for (UINT i = 0; i < constants.size(); ++i) {
         frame.objectBuffer->CopyData(i, constants[i]);
+        if (!frame.showColumns) continue;
+        ColumnMap packed{};
+        if (columns[i])
+            for (std::size_t j=0; j<packed.size(); ++j)
+                packed[j] = columns[i]->columns[j].DebugValue() | 0x80000000u;
+        frame.columnBuffer->CopyData(i, packed);
+    }
 }
 
 Matrix VoxelRenderer::PrepareShadow(FrameResource& frame, const RenderScene& scene) const {
@@ -135,6 +144,7 @@ void VoxelRenderer::PrepareFrame(FrameResource& frame, const RenderScene& scene,
                                  const GameTimer& timer, const DebugOptions& debug) {
     const auto& camera = scene.camera.value();
     assets.CopyMaterialConstants(frame);
+    frame.showColumns = debug.view >= DebugView::Height;
     PrepareObjects(frame, scene, assets);
     const auto shadowTransform = PrepareShadow(frame, scene);
     auto pass = MakePass(camera.view, camera.projection, camera.position, camera.nearZ, camera.farZ,
@@ -159,6 +169,7 @@ void VoxelRenderer::BindScene(const Commands& cmd, FrameResource& frame, VoxelAs
     cmd->SetRootDescriptorTable(StandardShaderSlot::TexturesMap, assets.Textures());
     constexpr UINT blockTexturesSlot = StandardShaderSlot::Count;
     cmd->SetRootDescriptorTable(blockTexturesSlot, assets.Textures(), assets.BlockTextureIndex());
+    cmd->SetRootConstantBufferView(StandardShaderSlot::Count + 2, *frame.columnBuffer, 0);
 }
 
 void VoxelRenderer::DrawLayer(const Commands& cmd, FrameResource& frame, RenderLayer layer, RenderMode mode,
@@ -180,6 +191,8 @@ void VoxelRenderer::DrawLayer(const Commands& cmd, FrameResource& frame, RenderL
                        : voxelSurface ? pipelines_.VoxelSurface(grid) : pipelines_.Get(mode);
         cmd->SetPipelineState(pipeline);
         cmd->SetRootConstantBufferView(StandardShaderSlot::ObjectData, *frame.objectBuffer, item.objectIndex);
+        if (voxelSurface && frame.showColumns)
+            cmd->SetRootConstantBufferView(StandardShaderSlot::Count + 2, *frame.columnBuffer, item.objectIndex);
         if (item.indirect) {
             cmd->SetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             item.indirect->Draw(cmd->GetGraphicsCommandList().Get(), StandardShaderSlot::Count + 1);
@@ -245,7 +258,7 @@ void VoxelRenderer::RecordMain(const Commands& cmd, FrameResource& frame, VoxelA
     DrawLayer(cmd, frame, RenderLayer::AlphaCutout, RenderMode::OpaqueAlphaDrop);
     DrawLayer(cmd, frame, RenderLayer::Transparent, RenderMode::Transparent);
 
-    if (debug.view != DebugView::None) {
+    if (debug.view == DebugView::ShadowMap || debug.view == DebugView::Ssao) {
         auto* map = debug.view == DebugView::ShadowMap ? shadow : ambient;
         cmd->SetRootDescriptorTable(StandardShaderSlot::AmbientMap, map);
         cmd->SetPipelineState(pipelines_.Get(RenderMode::Debug));

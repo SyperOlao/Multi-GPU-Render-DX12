@@ -91,10 +91,16 @@ namespace Profiling {
         Latency submitToPublish;
     };
 
+    struct GenerationMetrics {
+        unsigned pending = 0, inFlight = 0, started = 0, applied = 0, stale = 0;
+        bool paused = false;
+    };
+
     struct FrameMetrics {
         bool gpuMeshing = false, greedy = false, streaming = false;
         unsigned resident = 0, dirtyBefore = 0, dirtyAfter = 0, scheduled = 0, stale = 0;
         WorkerSample workers;
+        GenerationMetrics generation;
         UploadMetrics uploads;
         FirstDraws firstDraws;
     };

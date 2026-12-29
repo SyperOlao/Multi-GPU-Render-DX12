@@ -2,6 +2,7 @@
 #include "d3dApp.h"
 #include "FrameResource.h"
 #include "App/VoxelBenchmark.h"
+#include "App/VoxelOptions.h"
 #include "Profiling/Profiler.h"
 #include "Scene/Scene.h"
 #include "Scene/SceneModules.h"
@@ -9,12 +10,6 @@
 
 namespace Common {
     class VoxelModule;
-
-    struct VoxelOptions {
-        int benchmarkRadius = 0;
-        bool gpu = false;
-        MeshingMode mode = MeshingMode::Greedy;
-    };
 
     class SampleApp final : public D3DApp {
     public:

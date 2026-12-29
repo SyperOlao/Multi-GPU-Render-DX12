@@ -7,11 +7,14 @@
 #include "ShaderBuffersData.h"
 #include <DirectXCollision.h>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <vector>
 
 #ifndef MGPU_VOXELS_RENDERSCENE_H
 #define MGPU_VOXELS_RENDERSCENE_H
+
+namespace Voxels { struct SurfaceTile; }
 
 namespace Common {
     using EntityId = std::uint64_t;
@@ -23,6 +26,7 @@ namespace Common {
         RenderLayer layer = RenderLayer::Opaque;
         bool castsShadow = true;
         bool writesNormals = true;
+        std::shared_ptr<const Voxels::SurfaceTile> surface;
     };
 
     struct RenderItem {

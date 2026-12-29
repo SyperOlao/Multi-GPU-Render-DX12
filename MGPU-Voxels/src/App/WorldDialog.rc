@@ -1,0 +1,36 @@
+#pragma code_page(65001)
+#include <windows.h>
+#include "WorldDialogIds.h"
+
+IDD_WORLD DIALOGEX 0, 0, 288, 245
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "MGPU-Voxels · Настройки мира"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT           "Seed мира", -1, 10, 13, 49, 10
+    EDITTEXT        IDC_SEED, 64, 10, 76, 15, ES_AUTOHSCROLL
+    PUSHBUTTON      "Случайный", IDC_RANDOM_SEED, 146, 9, 62, 17
+    PUSHBUTTON      "Копировать", IDC_COPY_SEED, 214, 9, 64, 17
+    GROUPBOX        "Рельеф   ·   Блоки", -1, 10, 34, 268, 80
+    LTEXT           "Нижняя граница Y", -1, 19, 51, 79, 10
+    EDITTEXT        IDC_MIN_Y, 100, 48, 36, 15, ES_AUTOHSCROLL
+    LTEXT           "Верхняя граница Y", -1, 149, 51, 82, 10
+    EDITTEXT        IDC_MAX_Y, 232, 48, 36, 15, ES_AUTOHSCROLL
+    LTEXT           "Уровень моря", -1, 19, 72, 79, 10
+    EDITTEXT        IDC_SEA_LEVEL, 100, 69, 36, 15, ES_AUTOHSCROLL
+    LTEXT           "Амплитуда", -1, 149, 72, 82, 10
+    EDITTEXT        IDC_AMPLITUDE, 232, 69, 36, 15, ES_AUTOHSCROLL
+    LTEXT           "Шаг шума", -1, 19, 93, 79, 10
+    EDITTEXT        IDC_NOISE_STEP, 100, 90, 36, 15, ES_AUTOHSCROLL
+    LTEXT           "Генератор", -1, 149, 93, 46, 10
+    COMBOBOX        IDC_GENERATOR, 197, 90, 71, 48, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    GROUPBOX        "Радиус подгрузки F9   ·   Чанки", -1, 10, 120, 268, 38
+    LTEXT           "По X и Z (0–8)", -1, 19, 138, 79, 10
+    EDITTEXT        IDC_RADIUS_XZ, 100, 135, 36, 15, ES_AUTOHSCROLL
+    LTEXT           "По Y (0–4)", -1, 149, 138, 82, 10
+    EDITTEXT        IDC_RADIUS_Y, 232, 135, 36, 15, ES_AUTOHSCROLL
+    LTEXT           "Изменение seed или рельефа открывает другой мир. Правки каждого мира доступны до выхода из приложения.", -1, 11, 165, 266, 24
+    LTEXT           "F8 обновляет мир. Ctrl+F8 сбрасывает правки.", IDC_STATUS, 11, 191, 266, 23
+    DEFPUSHBUTTON   "Применить", IDOK, 146, 218, 62, 18
+    PUSHBUTTON      "Отмена", IDCANCEL, 214, 218, 64, 18
+END

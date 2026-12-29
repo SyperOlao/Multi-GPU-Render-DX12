@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.26)
 set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "$<$<CONFIG:Debug,RelWithDebInfo>:Embedded>")
-project(MGPU-Voxels LANGUAGES CXX)
+project(MGPU-Voxels LANGUAGES CXX RC)
 
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "Select a Visual Studio x64 toolchain in CLion (MSVC and Windows SDK).")
@@ -62,11 +62,20 @@ target_link_libraries(Graphics PUBLIC Allocator Utils)
 target_link_libraries(Common PUBLIC Graphics)
 
 add_library(VoxelGeometry STATIC
+    src/Assets/BlockTiles.cpp
+    src/Assets/BlockTiles.h
     src/Rendering/GpuMesher.cpp
     src/Rendering/GpuMesher.h
     src/Voxels/MeshScheduler.cpp
     src/Voxels/MeshScheduler.h
+    src/Voxels/GenerationQueue.h
+    src/Voxels/GenerationQueue.cpp
     src/Voxels/TerrainStream.h
+    src/Voxels/TerrainStream.cpp
+    src/Voxels/SurfaceTile.h
+    src/Voxels/BlockRegistry.h
+    src/Voxels/WorldSettings.cpp
+    src/Voxels/WorldSettings.h
     src/Voxels/VoxelChunk.cpp
     src/Voxels/VoxelChunk.h
     src/Voxels/VoxelMesher.cpp
@@ -94,7 +103,7 @@ if(BUILD_TESTING)
     add_dependencies(VoxelTests VoxelGpuTests)
     add_test(NAME VoxelGpuMeshing COMMAND VoxelGpuTests WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
     set_tests_properties(VoxelGpuMeshing PROPERTIES TIMEOUT 90)
-    foreach(suite IN ITEMS Palette World Meshing Binary Visibility Streaming Scheduler)
+    foreach(suite IN ITEMS Palette Materials World Meshing Binary Visibility Streaming Streaming3D Generation Scheduler Settings Biomes)
         add_test(NAME Voxel${suite} COMMAND VoxelTests ${suite})
     endforeach()
 endif()
@@ -149,6 +158,11 @@ target_sources(MGPU-Voxels PRIVATE
     src/Controllers/Camera/VoxelCameraController.h
     src/App/VoxelBenchmark.cpp
     src/App/VoxelBenchmark.h
+    src/App/VoxelOptions.h
+    src/App/WorldDialog.cpp
+    src/App/WorldDialog.h
+    src/App/WorldDialog.rc
+    src/App/WorldDialogIds.h
     src/App/BuildDemoScene.cpp
     src/App/BuildDemoScene.h
     src/Scene/Scene.cpp

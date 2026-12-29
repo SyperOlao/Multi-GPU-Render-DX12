@@ -75,7 +75,9 @@ namespace Profiling {
                "publish_cpu_ms,submit_publish_avg_ms,submit_publish_max_ms,"
                "first_draw_count,mesh_latency_avg_ms,mesh_latency_max_ms,"
                "working_set_bytes,private_bytes,local_usage_bytes,local_budget_bytes,"
-               "nonlocal_usage_bytes,nonlocal_budget_bytes\n";
+               "nonlocal_usage_bytes,nonlocal_budget_bytes,"
+               "generation_pending,generation_in_flight,generation_started,generation_applied,"
+               "generation_stale,generation_paused\n";
     }
 
     void WriteRow(std::ostream& out, const Sample& s) {
@@ -122,6 +124,8 @@ namespace Profiling {
             out << ',';
             if (value) out << *value;
         }
-        out << '\n';
+        const auto& g = m.generation;
+        out << ',' << g.pending << ',' << g.inFlight << ',' << g.started << ',' << g.applied
+            << ',' << g.stale << ',' << g.paused << '\n';
     }
 }

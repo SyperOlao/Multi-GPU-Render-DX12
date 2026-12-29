@@ -1,6 +1,8 @@
+#include "App/VoxelOptions.h"
 #include "Rendering/GpuMesher.h"
 #include "Surface.h"
 #include "Voxels/VoxelTerrain.h"
+#include "Voxels/TerrainStream.h"
 #include "d3dUtil.h"
 #include <d3dcompiler.h>
 #include <dxgi1_6.h>
@@ -232,6 +234,27 @@ namespace {
         Check(compare({air, &full}) == 0, "Empty chunk after checkerboard");
         for (bool merge : {false,true}) gpu.Run({checker}, merge, 12288, 17);
 
+        // Exercise the high texture bits on all six faces, plus both owners of a seam.
+        VoxelChunk::Cells tiles{};
+        for (const auto type : PlaceableBlocks) {
+            tiles.fill(type);
+            const auto uniform = VoxelChunk::Pack(tiles);
+            Check(compare({uniform}) == 6, "Uniform material did not merge");
+            compare({uniform, &full, &checker});
+        }
+        VoxelChunk shared;
+        shared.SetBlock(2, 1, 0, BlockType::Snow);
+        shared.SetBlock(3, 1, 0, BlockType::Dirt);
+        Check(compare({shared}) == 10, "Different materials sharing the same bottom texture merged");
+
+        for (int i = 0; i < VoxelChunk::Volume; ++i)
+            tiles[i] = (i / 256 + i / 16 % 16 + i % 16) % 2 ? BlockType::Stone : BlockType::Water;
+        const auto alternating = VoxelChunk::Pack(tiles);
+        Check(compare({alternating}) == 13056, "Maximum mixed-material surface");
+        for (bool merge : {false,true}) gpu.Run({alternating}, merge, 13056, 13055);
+        std::cout << MaterialCount << " materials, " << TileCount << " texture layers, "
+                  << GpuMesher::MaxQuads << " max quads OK\n";
+
         // A wider second row can cover the first run. Both partitions can
         // have two top quads, so counts and unit faces alone cannot catch this.
         VoxelChunk ledge;
@@ -249,10 +272,46 @@ namespace {
         for (int i = 0; i < 5; ++i) {
             for (auto& side : sides) {
                 VoxelChunk::Cells cells{};
-                for (auto& cell : cells) cell = static_cast<BlockType>(rng() % 4);
+                for (auto& cell : cells) cell = static_cast<BlockType>(rng() % BlockCount);
                 side = VoxelChunk::Pack(cells);
             }
             compare({sides[0], &sides[1], &sides[2], &sides[3], &sides[4], &sides[5], &sides[6]});
+        }
+        WorldConfig config;
+        config.world.minY = -48;
+        config.world.maxY = 48;
+        config.world.seaLevel = 39;
+        config.view.radiusXZ = config.view.radiusY = 1;
+        TerrainStream stream(config);
+        VoxelWorld region{{0,0,0},{0,0,0}};
+        stream.Reload(region);
+        stream.Follow(region,{});
+        FinishGeneration(stream,region);
+        for (ChunkCoord dir : {ChunkCoord{-1,0,0},{1,0,0},{0,-1,0},{0,1,0},{0,0,-1},{0,0,1}}) {
+            const auto edge = [](int d) { return d < 0 ? 0 : d > 0 ? 15 : 8; };
+            const Cell p{edge(dir.x),edge(dir.y),edge(dir.z)};
+            Check(stream.Edit(region,p,BlockType::Air), "Excavate seam");
+            Check(compare(region.Neighbors({})) == 5 && compare(region.Neighbors(dir)) == 2, "Open GPU seam");
+            Check(stream.Edit(region,p,BlockType::Stone), "Close seam");
+            Check(compare(region.Neighbors({})) == 0 && compare(region.Neighbors(dir)) == 1, "Closed GPU seam");
+            stream.Follow(region,{-dir.x,-dir.y,-dir.z});
+            FinishGeneration(stream,region);
+            Check(compare(region.Neighbors({})) == 1, "Departing GPU neighbor");
+            stream.Follow(region,{});
+            FinishGeneration(stream,region);
+            Check(compare(region.Neighbors({})) == 0, "Returning GPU neighbor");
+        }
+        std::cout << "3D streaming: 6 seams OK\n";
+        {
+            const auto settings = Common::VoxelOptions::Parse("").config.world;
+            VoxelWorld area{{-2,-1,-1},{2,2,1}};
+            VoxelTerrain::Fill(area,settings);
+            for (Cell p : {Cell{-32,9,-16},{-16,10,28},{16,11,12},{32,23,24}}) {
+                const auto c = Locate(p).chunk;
+                compare(area.Neighbors(c));
+                compare(area.Neighbors({c.x,c.y-1,c.z}));
+            }
+            std::cout << "Biome terrain: 4 surfaces and lower neighbors OK\n";
         }
         for (int radius : {1, 3}) {
             VoxelWorld world{{-radius,0,-radius},{radius-1,0,radius-1}};

@@ -39,7 +39,7 @@ namespace Common {
 
         explicit VoxelAssets(const std::shared_ptr<GDevice>& device);
         void LoadStartupTextures();
-        void RecordStartupModels(const std::shared_ptr<GCommandList>& cmd);
+        void RecordStartupModels(const std::shared_ptr<GCommandList>& cmd, bool stage6);
         void FinishStartup();
         UINT TextureCount() const;
         UINT MaterialCapacity();
@@ -62,12 +62,13 @@ namespace Common {
         Batch RecordUploads(const std::shared_ptr<GCommandList>& cmd);
         void MarkSubmitted(Batch batch, UINT64 fence);
         bool Idle() const { return pending_.empty() && inFlight_.empty(); }
+        bool UploadsFull() const;
         void PublishCompletedUploads(const GCommandQueue& queue);
 
     private:
         void LoadStudyTexture(const std::shared_ptr<GCommandList>& cmdList);
         void GenerateMipMaps();
-        void BuildBlockTextures(const std::shared_ptr<GCommandList>& cmd);
+        void BuildBlockTextures(const std::shared_ptr<GCommandList>& cmd, bool stage6);
         void BuildMaterials();
         struct Slot {
             ModelVersion current;

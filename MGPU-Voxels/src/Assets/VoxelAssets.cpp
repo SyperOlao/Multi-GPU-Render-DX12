@@ -5,11 +5,13 @@
 #include "VoxelAssets.h"
 #include "../../FrameResource.h"
 #include "Voxels/VoxelModelBuilder.h"
+#include "Voxels/MeshScheduler.h"
 #include "GDevice.h"
 #include "Material.h"
 #include "Voxels/VoxelChunk.h"
 #include <DirectXTex.h>
-#include <random>
+#include "BlockTiles.h"
+#include <cstring>
 #include <algorithm>
 #include <stdexcept>
 
@@ -117,36 +119,17 @@ namespace Common {
         seamless->InitMaterial(&srvHeap);
     }
 
-    void VoxelAssets::BuildBlockTextures(const std::shared_ptr<GCommandList>& cmd) {
-        // Small, repeatable tiles with the same resolution and mip chain on every slice.
-        using Voxels::BlockType;
-        struct Tile {
-            BlockType type;
-            std::uint8_t r, g, b;
-        };
-        constexpr Tile tiles[] = {
-            {BlockType::Grass, 108, 157, 65},
-            {BlockType::Dirt, 143, 95, 61},
-            {BlockType::Stone, 133, 137, 143}
-        };
-        constexpr UINT16 layers = static_cast<UINT16>(std::size(tiles));
-        constexpr UINT side = 16;
+    void VoxelAssets::BuildBlockTextures(const std::shared_ptr<GCommandList>& cmd, bool stage6) {
+        const auto tiles = Voxels::BuildTiles(stage6);
+        constexpr UINT16 layers = Voxels::TileCount;
+        constexpr UINT side = Voxels::TileSide;
         constexpr auto format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
         DirectX::ScratchImage base, mips;
         ThrowIfFailed(base.Initialize2D(format, side, side, layers, 1));
-        std::mt19937 rng{17};
-        for (const auto& tile : tiles) {
-            const auto* image = base.GetImage(0, Voxels::TextureLayer(tile.type), 0);
-            for (UINT y = 0; y < side; ++y) {
-                for (UINT x = 0; x < side; ++x) {
-                    auto* rgba = image->pixels + y * image->rowPitch + x * 4;
-                    const int shade = static_cast<int>(rng() % 39) - 19;
-                    rgba[0] = static_cast<std::uint8_t>(tile.r + shade);
-                    rgba[1] = static_cast<std::uint8_t>(tile.g + shade);
-                    rgba[2] = static_cast<std::uint8_t>(tile.b + shade);
-                    rgba[3] = 255;
-                }
-            }
+        for (unsigned layer = 0; layer < layers; ++layer) {
+            const auto* image = base.GetImage(0, layer, 0);
+            for (UINT y = 0; y < side; ++y)
+                std::memcpy(image->pixels + y * image->rowPitch, tiles[layer].data() + y * side, side * 4);
         }
 
         ThrowIfFailed(DirectX::GenerateMipMaps(base.GetImages(), base.GetImageCount(), base.GetMetadata(),
@@ -170,8 +153,8 @@ namespace Common {
         blockTextures_->CreateShaderResourceView(&view, &srvHeap, BlockTextureIndex());
     }
 
-    void VoxelAssets::RecordStartupModels(const std::shared_ptr<GCommandList>& cmd) {
-        BuildBlockTextures(cmd);
+    void VoxelAssets::RecordStartupModels(const std::shared_ptr<GCommandList>& cmd, bool stage6) {
+        BuildBlockTextures(cmd, stage6);
         const auto sphere = CreateMeshSlot();
         builtinMeshes_.emplace(BuiltinMesh::Sphere, sphere);
         slots_.at(sphere).current.model = loader.GenerateSphere(cmd);
@@ -308,6 +291,16 @@ namespace Common {
                 for (const auto& upload : submission.batch) u.inFlightBytes += upload.bytes;
             }
         }
+    }
+
+    bool VoxelAssets::UploadsFull() const {
+        if (!pending_.empty()) return true;
+        std::size_t count = 0, bytes = 0;
+        for (const auto& submission : inFlight_) {
+            count += submission.batch.size();
+            for (const auto& upload : submission.batch) bytes += upload.bytes;
+        }
+        return Voxels::UploadBudget::Full(count,bytes);
     }
 
     void VoxelAssets::PublishCompletedUploads(const GCommandQueue& queue) {

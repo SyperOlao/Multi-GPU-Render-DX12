@@ -168,6 +168,7 @@ namespace Common {
         rootSignature->AddDescriptorParameter(&texParam[3], 1, D3D12_SHADER_VISIBILITY_PIXEL);
         rootSignature->AddDescriptorParameter(&texParam[4], 1, D3D12_SHADER_VISIBILITY_PIXEL);
         rootSignature->AddShaderResourceView(0, 3, D3D12_SHADER_VISIBILITY_VERTEX); // Packed quads
+        rootSignature->AddConstantBufferParameter(2, 2, D3D12_SHADER_VISIBILITY_PIXEL); // Terrain maps
 
         rootSignature->Initialize(device_);
     }

@@ -10,7 +10,8 @@ namespace Common {
     enum class MeshingMode { Culling, Greedy };
     enum class MeshLayout { Triangles, VoxelQuads };
     enum class RenderLayer { Opaque, AlphaCutout, Transparent, Sky };
-    enum class DebugView { None, ShadowMap, Ssao };
+    // Values 3..6 are shared with the terrain pixel shader.
+    enum class DebugView { None, ShadowMap, Ssao, Height, Temperature, Humidity, Biome };
 
     enum class ShaderId {
         StandardVS, OpaquePS, AlphaDropPS,

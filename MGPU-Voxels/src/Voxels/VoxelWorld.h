@@ -4,10 +4,11 @@
 #pragma once
 #include "ChunkCoord.h"
 #include "ChunkNeighbors.h"
+#include <algorithm>
 #include <map>
 #include <chrono>
 #include <optional>
-#include <queue>
+#include <deque>
 #include <vector>
 #ifndef MGPU_VOXELS_VOXELWORLD_H
 #define MGPU_VOXELS_VOXELWORLD_H
@@ -18,6 +19,8 @@ namespace Voxels {
         bool dirty = false;
         std::chrono::steady_clock::time_point dirtySince{};
         std::uint64_t revision = 0;
+        std::uint64_t generation = 0;
+        bool loading = false;
     };
 
     class VoxelWorld {
@@ -43,8 +46,16 @@ namespace Voxels {
 
         // Leave unchanged chunks resident. Return empty new chunks for the generator.
         std::vector<ChunkCoord> Resize(ChunkCoord first, ChunkCoord last);
+        ChunkWindow Bounds() const { return {first_, last_}; }
+        template<class Compare>
+        void Prioritize(Compare before) { std::sort(dirty_.begin(), dirty_.end(), before); }
         void Replace(ChunkCoord c, VoxelChunk blocks);
         [[nodiscard]] std::uint64_t Revision(ChunkCoord c) const;
+        [[nodiscard]] ChunkTicket Version(ChunkCoord c) const;
+        [[nodiscard]] std::uint64_t WorldId() const { return worldId_; }
+        void BeginWorld();
+        void SetLoading(ChunkCoord c, bool loading) { chunks_.at(c).loading = loading; }
+        void PrioritizeEdit(Cell p);
         void MarkAllDirty();
         void TrackDirtyTime(bool enabled) { trackDirtyTime_ = enabled; }
         [[nodiscard]] std::optional<ChunkCoord> NextDirty() const;
@@ -56,11 +67,13 @@ namespace Voxels {
 
         void MarkDirty(ChunkCoord c);
         void MarkNeighbors(ChunkCoord c);
+        bool CanMesh(ChunkCoord c) const;
+        std::uint64_t worldId_ = 1, generation_ = 0;
         std::uint64_t revision_ = 0;
 
         ChunkCoord first_, last_;
         std::map<ChunkCoord, ChunkState> chunks_;
-        std::queue<ChunkCoord> dirty_;
+        std::deque<ChunkCoord> dirty_;
         bool trackDirtyTime_ = false;
     };
 }

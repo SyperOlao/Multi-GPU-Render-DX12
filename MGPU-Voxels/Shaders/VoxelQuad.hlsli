@@ -39,7 +39,7 @@ QuadVertex ExpandQuad(uint word, uint vertex)
     result.normal = float3(VoxelCell(face, 1, 0, 0)) * ((face & 1) ? 1.0 : -1.0);
     uint texU = face == 0 || face == 2 || face == 5 ? 1 - du : du;
     result.uv = float2(texU * width, (1 - dv) * height);
-    result.layer = (word >> 23) & 3;
+    result.layer = (word >> 23) & 255;
     result.corner = corner;
     return result;
 }

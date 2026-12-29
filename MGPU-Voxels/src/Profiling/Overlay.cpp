@@ -153,7 +153,11 @@ namespace {
                 std::snprintf(buf, sizeof(buf), "Uploads   %u pending   %u in flight   %.1f KiB",
                               u.pending, u.inFlight, u.inFlightBytes / 1024.);
                 Label(16, 585, buf, Text, false, 14);
-                if (const auto& l = history.LastDraw(); l.count) {
+                if (const auto& g = m.generation; g.pending || g.inFlight) {
+                    std::snprintf(buf, sizeof(buf), "Terrain   %u pending   %u in flight%s",
+                                  g.pending, g.inFlight, g.paused ? "   paused" : "");
+                    Label(16, 605, buf, g.paused ? Amber : Mint, false, 14);
+                } else if (const auto& l = history.LastDraw(); l.count) {
                     std::snprintf(buf, sizeof(buf), "First draw   %u   avg %.2f   max %.2f ms", l.count, l.Mean(), l.maxMs);
                     Label(16, 605, buf, Amber, false, 14);
                 } else Label(16, 605, "Waiting for first mesh draw", Muted, false, 14);

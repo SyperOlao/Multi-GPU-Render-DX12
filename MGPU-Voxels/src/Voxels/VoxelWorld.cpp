@@ -18,8 +18,7 @@ namespace Voxels {
         last_ = last;
         for (auto it = chunks_.begin(); it != chunks_.end();) {
             const auto c = it->first;
-            if (c.x < first.x || c.x > last.x || c.y < first.y || c.y > last.y ||
-                c.z < first.z || c.z > last.z) {
+            if (!Bounds().Contains(c)) {
                 it = chunks_.erase(it);
                 MarkNeighbors(c);
             } else {
@@ -27,17 +26,16 @@ namespace Voxels {
             }
         }
         // Remove queued work for evicted chunks before a coordinate can be reused.
-        for (auto left = dirty_.size(); left > 0; --left) {
-            const auto c = dirty_.front();
-            dirty_.pop();
-            if (Find(c)) dirty_.push(c);
-        }
+        dirty_.erase(std::remove_if(dirty_.begin(), dirty_.end(),
+            [&](ChunkCoord c) { return !Bounds().Contains(c); }), dirty_.end());
         std::vector<ChunkCoord> added;
         for (int x = first.x; x <= last.x; ++x)
             for (int y = first.y; y <= last.y; ++y)
                 for (int z = first.z; z <= last.z; ++z) {
                     const ChunkCoord c{x, y, z};
-                    if (!chunks_.try_emplace(c).second) continue;
+                    auto [it, inserted] = chunks_.try_emplace(c);
+                    if (!inserted) continue;
+                    it->second.generation = ++generation_;
                     MarkDirty(c);
                     added.push_back(c);
                 }
@@ -66,6 +64,33 @@ namespace Voxels {
         return it == chunks_.end() ? 0 : it->second.revision;
     }
 
+    ChunkTicket VoxelWorld::Version(ChunkCoord c) const {
+        const auto it = chunks_.find(c);
+        if (it == chunks_.end()) return {c, worldId_, 0, 0};
+        return {c, worldId_, it->second.generation, it->second.revision};
+    }
+
+    void VoxelWorld::BeginWorld() {
+        ++worldId_;
+        for (auto& [c,state] : chunks_) {
+            state.loading = false;
+            MarkDirty(c);
+        }
+    }
+
+    void VoxelWorld::PrioritizeEdit(Cell p) {
+        const auto [c, local] = Locate(p);
+        const auto promote = [&](ChunkCoord selected) {
+            const auto it = std::find(dirty_.begin(), dirty_.end(), selected);
+            if (it != dirty_.end()) std::rotate(dirty_.begin(), it, it+1);
+        };
+        constexpr int edge = VoxelChunk::Size-1;
+        if (!local.x || local.x == edge) promote({c.x+(local.x ? 1 : -1), c.y, c.z});
+        if (!local.y || local.y == edge) promote({c.x, c.y+(local.y ? 1 : -1), c.z});
+        if (!local.z || local.z == edge) promote({c.x, c.y, c.z+(local.z ? 1 : -1)});
+        promote(c);
+    }
+
     Cell VoxelWorld::MinCell() const {
         return FirstCell(first_);
     }
@@ -92,7 +117,7 @@ namespace Voxels {
         it->second.revision = ++revision_;
         if (it->second.dirty) return;
 
-        dirty_.push(c);
+        dirty_.push_back(c);
         it->second.dirty = true;
         // Coalesced changes share the first enqueue time until this revision is scheduled.
         using Clock = std::chrono::steady_clock;
@@ -112,8 +137,8 @@ namespace Voxels {
             return false;
 
         MarkDirty(c);
-        // Repainting an opaque block cannot expose or hide a neighbor's face.
-        if (previous != BlockType::Air && type != BlockType::Air)
+        // Only a change of surface class can change a neighbor's face.
+        if (Definition(previous).surface == Definition(type).surface)
             return true;
 
         constexpr int edge = VoxelChunk::Size - 1;
@@ -143,19 +168,29 @@ namespace Voxels {
         }
     }
 
+    bool VoxelWorld::CanMesh(ChunkCoord c) const {
+        // A missing neighbor is a display edge. An incoming neighbor has unknown faces.
+        const auto ready = [&](ChunkCoord p) {
+            const auto it = chunks_.find(p);
+            return it == chunks_.end() || !it->second.loading;
+        };
+        return ready(c) && ready({c.x-1,c.y,c.z}) && ready({c.x+1,c.y,c.z}) &&
+               ready({c.x,c.y-1,c.z}) && ready({c.x,c.y+1,c.z}) &&
+               ready({c.x,c.y,c.z-1}) && ready({c.x,c.y,c.z+1});
+    }
+
     void VoxelWorld::MarkMeshQueued(const ChunkCoord c) {
-        const auto head = NextDirty();
-        if (!head || head->x != c.x || head->y != c.y || head->z != c.z)
+        const auto it = std::find_if(dirty_.begin(), dirty_.end(), [&](ChunkCoord p) { return CanMesh(p); });
+        if (it == dirty_.end() || !(*it == c))
             throw std::logic_error("Expected the first dirty chunk");
 
         chunks_.at(c).dirty = false;
-        dirty_.pop();
+        dirty_.erase(it);
     }
     std::optional<ChunkCoord> VoxelWorld::NextDirty() const {
-        if (dirty_.empty()) {
-            return std::nullopt;
-        }
-        return dirty_.front();
+        for (auto c : dirty_)
+            if (CanMesh(c)) return c;
+        return std::nullopt;
     }
 
 }

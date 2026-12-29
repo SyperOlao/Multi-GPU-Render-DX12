@@ -12,12 +12,13 @@ namespace Voxels {
     static std::optional<VoxelHit> TraceGrid(
         const Cell begin, const Cell end, Sample solid,
         const DirectX::SimpleMath::Vector3 &origin,
-        const DirectX::SimpleMath::Vector3 &direction) {
+        const DirectX::SimpleMath::Vector3 &direction, Cell renderOrigin = {}) {
         const int lo[3] = {begin.x, begin.y, begin.z};
         const int hi[3] = {end.x, end.y, end.z};
         constexpr double inf = std::numeric_limits<double>::infinity();
-        constexpr float borders = 0.5f;
-        const double o[3] = {origin.x + borders, origin.y + borders, origin.z + borders};
+        // Add the integral offset only after promotion. A large float would lose the half-cell.
+        const double o[3] = {origin.x + 0.5 + renderOrigin.x, origin.y + 0.5 + renderOrigin.y,
+                             origin.z + 0.5 + renderOrigin.z};
         const double d[3] = {direction.x, direction.y, direction.z};
         if (d[0] == 0 && d[1] == 0 && d[2] == 0) {
             return std::nullopt;
@@ -57,7 +58,9 @@ namespace Voxels {
         std::optional<Cell> previous;
         for (;;) {
             const Cell current{cell[0], cell[1], cell[2]};
-            if (solid(current))
+            const std::optional<bool> occupied = solid(current);
+            if (!occupied) return std::nullopt;
+            if (*occupied)
                 return VoxelHit{current, previous};
 
             const double t = std::min({next[0], next[1], next[2]});
@@ -84,9 +87,20 @@ namespace Voxels {
 
     std::optional<VoxelHit> Raycast(const VoxelWorld &world,
                                     const DirectX::SimpleMath::Vector3 &origin,
-                                    const DirectX::SimpleMath::Vector3 &direction) {
-        return TraceGrid(world.MinCell(), world.EndCell(),
-                         [&](Cell p) { return world.IsSolid(p); }, origin, direction);
+                                    const DirectX::SimpleMath::Vector3 &direction,
+                                    Cell renderOrigin, const WorldSettings* limits) {
+        auto lo = world.MinCell(), hi = world.EndCell();
+        if (limits) {
+            lo.y = std::max(lo.y, limits->minY);
+            hi.y = std::min(hi.y, limits->maxY + 1);
+            if (lo.y >= hi.y) return std::nullopt;
+        }
+        return TraceGrid(lo, hi, [&](Cell p) -> std::optional<bool> {
+            const auto [c, local] = Locate(p);
+            const auto& state = world.Chunks().at(c);
+            if (state.loading) return {}; // Never pick through a layer of unknown blocks.
+            return Definition(state.blocks.GetBlock(local.x,local.y,local.z)).pickable;
+        }, origin, direction, renderOrigin);
     }
 
     std::optional<VoxelHit> Raycast(
@@ -95,7 +109,7 @@ namespace Voxels {
         const DirectX::SimpleMath::Vector3 &direction) {
         constexpr int n = VoxelChunk::Size;
         return TraceGrid({0, 0, 0}, {n, n, n},
-                         [&](Cell p) { return chunk.IsSolid(p.x, p.y, p.z); },
+                         [&](Cell p) { return Definition(chunk.GetBlock(p.x, p.y, p.z)).pickable; },
                          origin, direction);
     }
 }
