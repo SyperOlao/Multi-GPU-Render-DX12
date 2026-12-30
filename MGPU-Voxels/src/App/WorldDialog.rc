@@ -1,8 +1,9 @@
 #pragma code_page(65001)
 #include <windows.h>
+#include <commctrl.h>
 #include "WorldDialogIds.h"
 
-IDD_WORLD DIALOGEX 0, 0, 288, 245
+IDD_WORLD DIALOGEX 0, 0, 288, 374
 STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "MGPU-Voxels · Настройки мира"
 FONT 9, "Segoe UI"
@@ -23,14 +24,36 @@ BEGIN
     LTEXT           "Шаг шума", -1, 19, 93, 79, 10
     EDITTEXT        IDC_NOISE_STEP, 100, 90, 36, 15, ES_AUTOHSCROLL
     LTEXT           "Генератор", -1, 149, 93, 46, 10
-    COMBOBOX        IDC_GENERATOR, 197, 90, 71, 48, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
-    GROUPBOX        "Радиус подгрузки F9   ·   Чанки", -1, 10, 120, 268, 38
-    LTEXT           "По X и Z (0–8)", -1, 19, 138, 79, 10
-    EDITTEXT        IDC_RADIUS_XZ, 100, 135, 36, 15, ES_AUTOHSCROLL
-    LTEXT           "По Y (0–4)", -1, 149, 138, 82, 10
-    EDITTEXT        IDC_RADIUS_Y, 232, 135, 36, 15, ES_AUTOHSCROLL
-    LTEXT           "Изменение seed или рельефа открывает другой мир. Правки каждого мира доступны до выхода из приложения.", -1, 11, 165, 266, 24
-    LTEXT           "F8 обновляет мир. Ctrl+F8 сбрасывает правки.", IDC_STATUS, 11, 191, 266, 23
-    DEFPUSHBUTTON   "Применить", IDOK, 146, 218, 62, 18
-    PUSHBUTTON      "Отмена", IDCANCEL, 214, 218, 64, 18
+    COMBOBOX        IDC_GENERATOR, 190, 90, 78, 98, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    GROUPBOX        "Пещеры   ·   Версии 3–5", -1, 10, 120, 268, 38
+    LTEXT           "Глубина", -1, 19, 138, 39, 10
+    EDITTEXT        IDC_CAVE_DEPTH, 60, 135, 28, 15, ES_AUTOHSCROLL
+    LTEXT           "Ширина", -1, 102, 138, 36, 10
+    EDITTEXT        IDC_TUNNEL_WIDTH, 140, 135, 28, 15, ES_AUTOHSCROLL
+    LTEXT           "Выходы, %", -1, 183, 138, 48, 10
+    EDITTEXT        IDC_ENTRANCE_PERCENT, 232, 135, 36, 15, ES_AUTOHSCROLL
+    GROUPBOX        "Дальность прорисовки   ·   Радиус в чанках", -1, 10, 164, 268, 60
+    LTEXT           "По X и Z", IDC_RADIUS_XZ_TEXT, 19, 176, 120, 11
+    CONTROL         "", IDC_RADIUS_XZ, "msctls_trackbar32", TBS_AUTOTICKS | WS_TABSTOP, 16, 188, 123, 17
+    LTEXT           "По Y", IDC_RADIUS_Y_TEXT, 149, 176, 120, 11
+    CONTROL         "", IDC_RADIUS_Y, "msctls_trackbar32", TBS_AUTOTICKS | WS_TABSTOP, 146, 188, 125, 17
+    CONTROL         "Вокруг камеры (F9)", IDC_STREAMING, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 19, 206, 101, 12
+    RTEXT           "", IDC_WINDOW_SIZE, 120, 207, 148, 11
+    GROUPBOX        "Погода", -1, 10, 229, 268, 76
+    LTEXT           "Осадки", -1, 19, 246, 42, 10
+    COMBOBOX        IDC_WEATHER, 64, 243, 72, 78, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "Интенсивность, %", -1, 149, 246, 82, 10
+    EDITTEXT        IDC_INTENSITY, 232, 243, 36, 15, ES_AUTOHSCROLL
+    LTEXT           "Ветер, блок/с (0–12)", -1, 19, 267, 81, 10
+    EDITTEXT        IDC_WIND_SPEED, 100, 264, 36, 15, ES_AUTOHSCROLL
+    LTEXT           "Угол ветра (0–359°)", -1, 149, 267, 82, 10
+    EDITTEXT        IDC_WIND_ANGLE, 232, 264, 36, 15, ES_AUTOHSCROLL
+    CONTROL         "Водопады и брызги", IDC_WATERFALLS, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 19, 285, 114, 13
+    LTEXT           "Авто учитывает климат биома", -1, 149, 286, 120, 11
+    LTEXT           "Слот (1–999999)", -1, 11, 314, 72, 10
+    EDITTEXT        IDC_SLOT, 85, 311, 51, 15, ES_AUTOHSCROLL | ES_NUMBER
+    LTEXT           "Автосохранение · F12 вручную", -1, 149, 314, 129, 11
+    LTEXT           "Другой слот, seed или рельеф открывает отдельный мир.", IDC_STATUS, 11, 331, 266, 17
+    DEFPUSHBUTTON   "Применить", IDOK, 146, 348, 62, 18
+    PUSHBUTTON      "Отмена", IDCANCEL, 214, 348, 64, 18
 END

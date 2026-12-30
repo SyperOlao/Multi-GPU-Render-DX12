@@ -112,11 +112,26 @@ namespace {
             Validate();
         }
 
+        void Submit() {
+            ThrowIfFailed(cmd->Close());
+            ID3D12CommandList* lists[]{cmd.Get()};
+            queue->ExecuteCommandLists(1, lists);
+            ThrowIfFailed(queue->Signal(fence.Get(), ++serial));
+            ThrowIfFailed(fence->SetEventOnCompletion(serial, nullptr));
+            ThrowIfFailed(device->GetDeviceRemovedReason());
+            Validate();
+        }
+
         Mesh Run(const ChunkNeighbors& chunk, bool merge, UINT expected, UINT capacity = GpuMesher::MaxQuads) {
             ThrowIfFailed(allocator->Reset());
             ThrowIfFailed(cmd->Reset(allocator.Get(), nullptr));
             auto job = mesher->Record(cmd.Get(), GpuMeshInput(chunk), merge, capacity);
 
+            Submit();
+            std::vector<UINT> water;
+            const auto h = job.ReadHeader(water);
+            ThrowIfFailed(allocator->Reset());
+            ThrowIfFailed(cmd->Reset(allocator.Get(), nullptr));
             cmd->CopyBufferRegion(stream.Get(), MaxBytes, job.transfer->upload.Get(), 0, 8);
             const auto transition = [&](D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
                 auto b = CD3DX12_RESOURCE_BARRIER::Transition(stream.Get(), before, after);
@@ -129,24 +144,22 @@ namespace {
             cmd->SetPipelineState(pso.Get());
             cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             cmd->SOSetTargets(0, 1, &view);
-            job.mesh->Draw(cmd.Get(), 0);
+            const auto leaves = h.draw[0].InstanceCount;
+            job.mesh->Draw(cmd.Get(), 0, Surface::Opaque, leaves + h.draw[1].InstanceCount);
+            job.mesh->Draw(cmd.Get(), 0, Surface::Cutout, leaves);
+            job.mesh->Draw(cmd.Get(), 0, Surface::Translucent, 0);
             cmd->SOSetTargets(0, 0, nullptr);
             transition(D3D12_RESOURCE_STATE_STREAM_OUT, D3D12_RESOURCE_STATE_COPY_SOURCE);
             cmd->CopyResource(readback.Get(), stream.Get());
-            // Buffers decay to COMMON on completion of ExecuteCommandLists.
-            ThrowIfFailed(cmd->Close());
-            ID3D12CommandList* lists[]{cmd.Get()};
-            queue->ExecuteCommandLists(1, lists);
-            ThrowIfFailed(queue->Signal(fence.Get(), ++serial));
-            ThrowIfFailed(fence->SetEventOnCompletion(serial, nullptr));
-            ThrowIfFailed(device->GetDeviceRemovedReason());
-            Validate();
-
-            const auto h = job.ReadHeader();
-            const auto count = h.draw.InstanceCount;
-            Check(h.draw.VertexCountPerInstance == 6 && !h.draw.StartVertexLocation && !h.draw.StartInstanceLocation,
-                  "Incorrect indirect arguments");
-            Check(h.commands == (count > 0) && count <= capacity, "Invalid command count");
+            Submit();
+            UINT count = 0;
+            for (const auto& draw : h.draw) {
+                Check(draw.VertexCountPerInstance == 6 && !draw.StartInstanceLocation &&
+                      !draw.StartVertexLocation && (!h.overflow || draw.InstanceCount == 0),
+                      "Incorrect per-pass indirect range");
+                count += draw.InstanceCount;
+            }
+            Check(count <= capacity && water.size() == h.draw[0].InstanceCount, "Invalid command count");
             if (expected > capacity) {
                 Check(h.overflow == 1 && h.attempted == expected && !count, "Overflow submitted partial geometry");
             } else {
@@ -168,6 +181,10 @@ namespace {
             const auto box = GeometryGenerator{}.CreateBox(1, 1, 1, 0);
             for (UINT i = 0; i < count; ++i) {
                 const auto* v = vertices.data() + 6*i;
+                const auto layer = static_cast<Tile>(v->TangentU.x);
+                Check((layer == Tile::Water) == (i >= count-water.size()) &&
+                      (layer == Tile::Leaves) == (i >= h.draw[2].InstanceCount && i < count-water.size()),
+                      "Wrong pass for texture");
                 const auto normal = v->Normal;
                 const auto center = (v[0].Position + v[2].Position) * 0.5f;
                 const auto size = Vector3::Max(v[0].Position, v[2].Position) - Vector3::Min(v[0].Position, v[2].Position);
@@ -193,20 +210,26 @@ namespace {
                 }
                 for (int j : {0, 1, 2, 5}) result.Vertices.push_back(v[j]);
             }
+            auto copy = result;
+            Check(SurfaceRanges::Partition(copy).water == water, "Packed water differs from drawn rectangles");
             return result;
         }
     };
 
     // Faces() discards both the partition and the draw order. At an edge
     // with equal depth, the first triangle determines the normal used by SSAO.
-    void CheckDrawOrder(const Mesh& gpu, const Mesh& cpu) {
-        Check(gpu.Indices32 == cpu.Indices32 && gpu.Vertices.size() == cpu.Vertices.size(),
-              "GPU Merge quad count or indices differ from CPU Greedy");
-        for (std::size_t i = 0; i < gpu.Vertices.size(); ++i) {
-            const auto& a = gpu.Vertices[i];
-            const auto& b = cpu.Vertices[i];
+    void CheckDrawOrder(const Mesh& gpu, Mesh cpu) {
+        auto captured = gpu;
+        const auto ranges = SurfaceRanges::Partition(cpu);
+        const auto actual = SurfaceRanges::Partition(captured);
+        Check(ranges.opaque == actual.opaque && ranges.leaves == actual.leaves &&
+              ranges.water == actual.water && gpu.Vertices.size() == cpu.Vertices.size(),
+              "GPU passes differ from CPU");
+        for (std::size_t i = 0; i < cpu.Indices32.size(); ++i) {
+            const auto& a = gpu.Vertices[gpu.Indices32[i]];
+            const auto& b = cpu.Vertices[cpu.Indices32[i]];
             Check(a.Position == b.Position && a.Normal == b.Normal && a.TexCord == b.TexCord &&
-                  a.TangentU == b.TangentU, "GPU Merge vertex data or draw order differs from CPU Greedy");
+                  a.TangentU == b.TangentU, "GPU vertex data or draw order differs from CPU");
         }
     }
 
@@ -219,6 +242,7 @@ namespace {
             const auto merged = gpu.Run(chunk, true, count);
             Check(Faces(culled, chunk.center) == expected, "GPU culling differs from CPU Greedy");
             Check(Faces(merged, chunk.center) == expected, "GPU merge differs from CPU Greedy");
+            CheckDrawOrder(culled, VoxelMesher::BuildCulling(chunk));
             CheckDrawOrder(merged, VoxelMesher::BuildBinaryGreedy(chunk));
             return merged.Indices32.size()/6;
         };
@@ -240,6 +264,9 @@ namespace {
             tiles.fill(type);
             const auto uniform = VoxelChunk::Pack(tiles);
             Check(compare({uniform}) == 6, "Uniform material did not merge");
+            // Force overflow with only one active pass, including water and foliage.
+            gpu.Run({uniform},true,6,5);
+            gpu.Run({uniform},false,6*16*16,5);
             compare({uniform, &full, &checker});
         }
         VoxelChunk shared;
@@ -303,7 +330,8 @@ namespace {
         }
         std::cout << "3D streaming: 6 seams OK\n";
         {
-            const auto settings = Common::VoxelOptions::Parse("").config.world;
+            auto settings = Common::VoxelOptions::Parse("").config.world;
+            settings.generatorVersion = WorldSettings::BiomeVersion;
             VoxelWorld area{{-2,-1,-1},{2,2,1}};
             VoxelTerrain::Fill(area,settings);
             for (Cell p : {Cell{-32,9,-16},{-16,10,28},{16,11,12},{32,23,24}}) {
@@ -312,6 +340,61 @@ namespace {
                 compare(area.Neighbors({c.x,c.y-1,c.z}));
             }
             std::cout << "Biome terrain: 4 surfaces and lower neighbors OK\n";
+        }
+        {
+            auto settings = Common::VoxelOptions::Parse("--seed 17").config.world;
+            settings.generatorVersion = WorldSettings::CaveVersion;
+            for (const Cell p : {Arch,Entrance,Tunnel}) {
+                const auto c = Locate(p).chunk;
+                VoxelWorld area{{c.x-2,c.y-2,c.z-2},{c.x+2,c.y+1,c.z+1}};
+                VoxelTerrain::Fill(area,settings);
+                Check(!area.IsSolid(p), "Cave waypoint obstructed");
+                compare(area.Neighbors(c));
+                compare(area.Neighbors({c.x,c.y-1,c.z}));
+                compare(area.Neighbors({c.x-1,c.y,c.z}));
+                compare(area.Neighbors({c.x+1,c.y,c.z}));
+                compare(area.Neighbors({c.x,c.y,c.z-1}));
+            }
+            std::cout << "Arch, cave entrance and vertical tunnel seam OK\n";
+        }
+        {
+            auto settings = Common::VoxelOptions::Parse("--seed 17").config.world;
+            settings.generatorVersion = WorldSettings::FeatureVersion;
+            VoxelWorld area{{-3,-3,-2},{1,2,1}};
+            VoxelTerrain::Fill(area,settings);
+            Check(area.GetBlock(Tree)==BlockType::Wood && area.GetBlock(Crown)==BlockType::Leaves &&
+                  area.GetBlock(Shrub)==BlockType::Leaves && area.GetBlock(Vein)==BlockType::Ore, "Feature route");
+            const auto checkSeams = [&] {
+                for (int x : {-2,-1})
+                    for (int y : {0,1})
+                        for (int z : {-1,0}) compare(area.Neighbors({x,y,z}));
+                compare(area.Neighbors(Locate(Shrub).chunk));
+                for (int y : {-2,-1}) compare(area.Neighbors({0,y,0}));
+            };
+            checkSeams();
+            Check(area.SetBlock(Crown,BlockType::Air) && area.SetBlock(Vein,BlockType::Air), "Feature edits");
+            checkSeams();
+            std::cout << "Tree across eight chunks, shrub and ore seam before and after edits OK\n";
+        }
+        {
+            const auto settings = Common::VoxelOptions::Parse("--seed 17").config.world;
+            VoxelWorld area{{-4,-2,1},{-2,1,2}};
+            VoxelTerrain::Fill(area,settings);
+            Check(area.GetBlock(Lake)==BlockType::Water && area.GetBlock(Pool)==BlockType::Water, "Water route");
+            for (int x : {-4,-3,-2})
+                for (int y : {-2,-1,0})
+                    for (int z : {1,2}) compare(area.Neighbors({x,y,z}));
+            for (auto type : {BlockType::Stone,BlockType::Water,BlockType::Leaves,BlockType::Air}) {
+                Check(area.SetBlock(Lake,type), "Water seam edit");
+                for (const ChunkCoord c : {ChunkCoord{-3,0,2},{-4,0,2},{-3,0,1}}) compare(area.Neighbors(c));
+            }
+            VoxelChunk mixed;
+            mixed.SetBlock(1,1,1,BlockType::Stone);
+            mixed.SetBlock(2,1,1,BlockType::Leaves);
+            mixed.SetBlock(3,1,1,BlockType::Water);
+            Check(compare({mixed})==16, "Three-pass overflow fixture");
+            for (bool merge : {false,true}) gpu.Run({mixed},merge,16,15);
+            std::cout << "Lake, underwater seams and overflow in all three passes OK\n";
         }
         for (int radius : {1, 3}) {
             VoxelWorld world{{-radius,0,-radius},{radius-1,0,radius-1}};

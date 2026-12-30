@@ -26,6 +26,7 @@ namespace Voxels {
         struct Result {
             ChunkTicket ticket;
             VoxelChunk blocks;
+            std::vector<Edit> originals;
             std::shared_ptr<const SurfaceTile> surface;
             std::exception_ptr error;
         };

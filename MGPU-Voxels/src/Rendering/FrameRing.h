@@ -5,6 +5,7 @@
 #include "../../FrameResource.h"
 #include "GCommandQueue.h"
 #include <array>
+#include <deque>
 #ifndef MGPU_VOXELS_FRAMERING_H
 #define MGPU_VOXELS_FRAMERING_H
 
@@ -18,6 +19,7 @@ namespace Common {
 
     private:
         std::array<std::unique_ptr<FrameResource>, globalCountFrameResources> slots_;
+        std::deque<std::shared_ptr<GModel>> retiredModels_;
         std::size_t next_ = 0;
     };
 }

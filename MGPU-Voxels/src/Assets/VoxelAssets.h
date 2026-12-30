@@ -6,7 +6,9 @@
 #include "Profiling/FrameMetrics.h"
 #include "Scene/RenderScene.h"
 #include "Rendering/GpuMesher.h"
+#include "Voxels/VoxelMesher.h"
 #include "AssetsLoader.h"
+#include "BlockTiles.h"
 #include "GModel.h"
 #include "GDescriptor.h"
 #include "GCommandQueue.h"
@@ -27,6 +29,7 @@ namespace Common {
             std::size_t quads = 0;
             std::shared_ptr<const Voxels::IndirectMesh> indirect;
             Profiling::TimePoint dirtySince{};
+            std::shared_ptr<const Voxels::SurfaceRanges> ranges;
         };
         struct Upload {
             MeshId id;
@@ -48,6 +51,7 @@ namespace Common {
         GDescriptor* Textures();
         UINT SkyIndex() const;
         UINT BlockTextureIndex() const { return TextureCount(); }
+        const Voxels::TileIcons& BlockIcons() const { return blockIcons_; }
 
         MeshId FindMesh(BuiltinMesh mesh) const;
         ModelVersion ResolveMesh(MeshId id) const;
@@ -94,6 +98,7 @@ namespace Common {
         AssetsLoader loader;
         GDescriptor srvHeap;
         std::shared_ptr<GTexture> blockTextures_;
+        Voxels::TileIcons blockIcons_{};
         std::unordered_map<BuiltinTexture, UINT> textureIndices_;
         std::unordered_map<BuiltinMaterial, UINT> materialIndices_;
         MeshId nextId_ = 1;

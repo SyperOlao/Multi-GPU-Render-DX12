@@ -8,7 +8,7 @@ namespace Voxels {
     enum class Biome : std::uint8_t { Plains, Forest, Desert, SnowyMountains };
 
     // Immutable generated surface. All climate values are normalized to 0..255.
-    // The top solid cell is y, whereas VoxelTerrain::Height returns y+1.
+    // The top ground cell is y, before vegetation. VoxelTerrain::Height returns y+1.
     struct SurfaceColumn {
         std::int16_t y;
         std::uint8_t temperature, humidity, slope, soilDepth;
@@ -17,6 +17,11 @@ namespace Voxels {
         std::array<std::uint8_t,4> weights;
         std::uint8_t elevation;
 
+        // Version 3 keeps the density parameters even when an entrance lowers y.
+        std::int16_t baseY = 0;
+        std::uint8_t displacement = 0, cover = 0;
+
+        // Stratigraphy only. Version 3 tests the rock/void field before applying it.
         BlockType Material(int cellY, int minY) const {
             if (cellY < minY || cellY > y) return BlockType::Air;
             if (cellY == y) return top;

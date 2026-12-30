@@ -17,6 +17,8 @@
 #include "Voxels/VoxelWorld.h"
 #include "Voxels/MeshScheduler.h"
 #include "Voxels/TerrainStream.h"
+#include "Voxels/WorldSave.h"
+#include "Voxels/Weather.h"
 
 namespace Common {
     struct VoxelTimings {
@@ -57,15 +59,20 @@ namespace Common {
         std::wstring SurfaceStatus(const Scene& scene) const;
         bool HasBiomeMaps() const {
             return pattern_ == ChunkPattern::Terrain &&
-                   terrain_.Config().world.generatorVersion == Voxels::WorldSettings::BiomeVersion;
+                   terrain_.Config().world.generatorVersion >= Voxels::WorldSettings::BiomeVersion;
         }
         void Fill(ChunkPattern pattern);
         void OpenWorld(const Voxels::WorldConfig& config);
+        void Restore(Scene& scene,const Voxels::WorldConfig& config,Voxels::WorldSave& save);
+        Voxels::SavedCamera Viewpoint(const Scene& scene,const Voxels::WorldSave& save) const;
+        const Voxels::TerrainStream& Terrain() const { return terrain_; }
+        void PrepareWeather(RenderScene& scene, double dt);
         void ResetEdits();
-        void ToggleStreaming();
+        bool Streaming() const { return streaming_; }
+        void SetStreaming(bool enabled);
         void CollectMeshes(VoxelAssets& assets);
         void EditAt(const Scene &scene, const CameraView &view,
-                    int x, int y, int width, int height, bool place);
+                    int x, int y, int width, int height, bool place, bool throughWater = false);
 
     private:
         static constexpr unsigned GpuBuildsPerFrame = 4;
@@ -84,6 +91,7 @@ namespace Common {
         Voxels::Cell origin_{}, shownLo_{}, shownHi_{};
         ChunkPattern pattern_ = ChunkPattern::Terrain;
         Voxels::TerrainStream terrain_;
+        Voxels::Weather weather_;
         Voxels::MeshScheduler scheduler_;
         Voxels::VoxelWorld world_;
         VoxelTimings timings_;

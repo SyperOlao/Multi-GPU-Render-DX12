@@ -1,6 +1,7 @@
 #pragma once
 #include "Scene/RenderScene.h"
 #include "Voxels/ChunkCoord.h"
+#include "Voxels/WorldSettings.h"
 #include <climits>
 #include <cmath>
 
@@ -8,7 +9,8 @@ namespace Common {
     inline Voxels::Cell CameraCell(Vector3 local, Voxels::Cell origin) {
         // Leave headroom for the outer ring, neighboring chunks and the exclusive end cell.
         const auto axis = [](float p, int offset) {
-            constexpr double limit = INT_MAX - 32 * Voxels::VoxelChunk::Size;
+            constexpr int margin = Voxels::ViewSettings::MaxRadiusXZ + 3;
+            constexpr double limit = INT_MAX - margin * Voxels::VoxelChunk::Size;
             const double cell = std::floor(p + 0.5) + offset;
             return static_cast<int>(std::clamp(cell, -limit, limit));
         };

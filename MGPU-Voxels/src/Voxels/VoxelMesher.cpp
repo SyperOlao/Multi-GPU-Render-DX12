@@ -132,36 +132,78 @@ namespace {
 }
 
 namespace Voxels {
+    // Inverse of ExpandQuad in VoxelQuad.hlsli. Only water must leave the
+    // original mesh to participate in the global back-to-front draw.
+    static unsigned PackWater(const Vertex* v) {
+        const auto n = v->Normal;
+        const auto low = Vector3::Min(v[0].Position,v[2].Position) - n*0.5f + Vector3{0.5f,0.5f,0.5f};
+        const auto high = Vector3::Max(v[0].Position,v[2].Position);
+        const auto size = high - Vector3::Min(v[0].Position,v[2].Position);
+        const unsigned face = n.x ? (n.x > 0) : n.y ? 2+(n.y > 0) : 4+(n.z > 0);
+        const unsigned u = unsigned(n.x ? low.z : low.x), width = unsigned(n.x ? size.z : size.x);
+        const unsigned row = unsigned(n.y ? low.z : low.y), height = unsigned(n.y ? size.z : size.y);
+        const unsigned slice = unsigned(n.x ? low.x : n.y ? low.y : low.z);
+        return u | (row<<4) | (slice<<8) | ((width-1)<<12) | ((height-1)<<16) |
+               (face<<20) | (unsigned(Tile::Water)<<23);
+    }
+
+    SurfaceRanges SurfaceRanges::Partition(GeometryGenerator::MeshData& mesh) {
+        SurfaceRanges result;
+        const auto count = static_cast<unsigned>(mesh.Indices32.size()/6);
+        const auto tile = [&](unsigned q) { return static_cast<Tile>(mesh.Vertices[q*4].TangentU.x); };
+        for (unsigned q=0; q<count; ++q) {
+            if (tile(q) == Tile::Water) result.water.push_back(PackWater(&mesh.Vertices[q*4]));
+            else if (tile(q) == Tile::Leaves) ++result.leaves;
+            else ++result.opaque;
+        }
+        // Keep the vertex order (including SV_VertexID for the grid) and
+        // stably group just the indices. Dry opaque chunks need no allocation.
+        if (result.opaque == count || result.leaves == count) return result;
+        std::vector<DWORD> grouped(6*(result.opaque+result.leaves));
+        unsigned opaque = 0, leaves = 6*result.opaque;
+        for (unsigned q=0; q<count; ++q) {
+            if (tile(q) == Tile::Water) continue;
+            auto& first = tile(q) == Tile::Leaves ? leaves : opaque;
+            std::copy_n(mesh.Indices32.data()+6*q,6,grouped.data()+first);
+            first += 6;
+        }
+        mesh.Indices32 = std::move(grouped);
+        return result;
+    }
+
     GeometryGenerator::MeshData VoxelMesher::BuildCulling(const ChunkNeighbors& chunk) {
         if (chunk.center.Empty()) return {};
         GeometryGenerator generator;
         const auto box = generator.CreateBox(1.0f, 1.0f, 1.0f, 0);
         assert(box.Vertices.size() == 24);
         GeometryGenerator::MeshData result;
-        for (int x = 0; x < VoxelChunk::Size; ++x) {
-            for (int y = 0; y < VoxelChunk::Size; ++y) {
-                for (int z = 0; z < VoxelChunk::Size; ++z) {
-                    const auto type = chunk.center.GetBlock(x, y, z);
-                    if (type == BlockType::Air) continue;
-                    const Vector3 center{static_cast<float>(x), static_cast<float>(y), static_cast<float>(z)};
-                    for (int face = 0; face < 6; ++face) {
-                        const int first = 4 * face;
-                        const auto &n = box.Vertices[first].Normal;
-                        if (!VisibleFace(type, chunk.GetBlock(x + static_cast<int>(n.x), y + static_cast<int>(n.y),
-                                                              z + static_cast<int>(n.z))))
-                            continue;
-                        const auto base = static_cast<DWORD>(result.Vertices.size());
-                        for (int i = 0; i < 4; ++i) {
-                            auto vertex = box.Vertices[first + i];
-                            SetLayer(vertex, type);
-                            vertex.Position += center;
-                            result.Vertices.push_back(vertex);
+        // At shared edges depth ties can change normals and SSAO. Match the
+        // GPU's (orientation, slice, material, row, column) order even for
+        // unit faces. Keep the visibility test independent of binary greedy.
+        for (const auto& plane : FacePlanes) {
+            for (int d : {-1,1}) {
+                for (int slice=0; slice<N; ++slice) {
+                    Row visible[MaterialCount][N]{};
+                    int p[3];
+                    for (int v=0; v<N; ++v) {
+                        p[plane.VAxis] = v;
+                        for (int u=0; u<N; ++u) {
+                            p[plane.UAxis] = u;
+                            p[plane.NormalAxis] = slice;
+                            const auto type = chunk.GetBlock(p[0],p[1],p[2]);
+                            if (type == BlockType::Air) continue;
+                            p[plane.NormalAxis] += d;
+                            if (VisibleFace(type,chunk.GetBlock(p[0],p[1],p[2])))
+                                visible[unsigned(type)-1][v] |= Row(1u << u);
                         }
-                        result.Indices32.insert(result.Indices32.end(), {
-                                                    base, base + 1, base + 2,
-                                                    base, base + 2, base + 3,
-                                                });
                     }
+                    for (int m=0; m<int(MaterialCount); ++m)
+                        for (int v=0; v<N; ++v)
+                            for (unsigned row=visible[m][v]; row; row &= row-1) {
+                                unsigned long u;
+                                _BitScanForward(&u,row);
+                                AppendQuad(result,box,plane,slice+(d>0),int(u),v,1,1,d*(m+1));
+                            }
                 }
             }
         }

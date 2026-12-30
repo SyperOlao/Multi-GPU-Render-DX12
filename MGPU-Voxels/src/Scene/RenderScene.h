@@ -14,7 +14,7 @@
 #ifndef MGPU_VOXELS_RENDERSCENE_H
 #define MGPU_VOXELS_RENDERSCENE_H
 
-namespace Voxels { struct SurfaceTile; }
+namespace Voxels { struct SurfaceTile; struct WeatherSprite; }
 
 namespace Common {
     using EntityId = std::uint64_t;
@@ -50,6 +50,8 @@ namespace Common {
         bool hasShadowLight = false;
         DirectX::BoundingSphere shadowBounds{};
         std::vector<RenderItem> items;
+        // Consumed by PrepareFrame before the next simulation step.
+        const std::vector<Voxels::WeatherSprite>* weather = nullptr;
 
         void AddDirectionalLight(const LightData &light, bool castsShadow);
     };

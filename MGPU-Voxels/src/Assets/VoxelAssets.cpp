@@ -123,7 +123,9 @@ namespace Common {
         const auto tiles = Voxels::BuildTiles(stage6);
         constexpr UINT16 layers = Voxels::TileCount;
         constexpr UINT side = Voxels::TileSide;
-        constexpr auto format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        // Use the same color conversion as the scene target. The shared engine
+        // can disable sRGB views, in which case decoding only the tiles darkens them.
+        const auto format = GetSRGBFormat(DXGI_FORMAT_R8G8B8A8_UNORM);
         DirectX::ScratchImage base, mips;
         ThrowIfFailed(base.Initialize2D(format, side, side, layers, 1));
         for (unsigned layer = 0; layer < layers; ++layer) {
@@ -135,6 +137,15 @@ namespace Common {
         ThrowIfFailed(DirectX::GenerateMipMaps(base.GetImages(), base.GetImageCount(), base.GetMetadata(),
                                                DirectX::TEX_FILTER_BOX, 0, mips));
         const auto levels = static_cast<UINT16>(mips.GetMetadata().mipLevels);
+        // Keep only the menu-sized mip on the CPU. Opening B never reads the atlases again.
+        constexpr auto icon = Voxels::IconSide;
+        unsigned iconMip = 0;
+        while ((side >> iconMip) > icon) ++iconMip;
+        for (unsigned layer = 0; layer < layers; ++layer) {
+            const auto* image = mips.GetImage(iconMip, layer, 0);
+            for (unsigned y = 0; y < icon; ++y)
+                std::memcpy(blockIcons_[layer].data() + y*icon, image->pixels + y*image->rowPitch, icon*4);
+        }
         const auto desc = CD3DX12_RESOURCE_DESC::Tex2D(format, side, side, layers, levels);
         blockTextures_ = std::make_shared<GTexture>(device_, desc, L"Voxel materials");
         std::vector<D3D12_SUBRESOURCE_DATA> data;
@@ -263,14 +274,17 @@ namespace Common {
                     stats->dispatchMs += Profiling::ElapsedMs(start, Clock::now());
                 }
             } else {
+                upload.version.quads = request.data.Indices32.size() / 6;
+                if (request.layout == MeshLayout::VoxelQuads)
+                    upload.version.ranges = std::make_shared<Voxels::SurfaceRanges>(
+                        Voxels::SurfaceRanges::Partition(request.data));
                 const auto vertices = request.data.Vertices.size() * sizeof(Vertex);
                 const auto indices = request.data.Indices32.size() * sizeof(DWORD);
-                upload.bytes = vertices + indices;
+                upload.bytes = indices ? vertices + indices : 0;
                 if (stats) {
-                    stats->vertexBytes += vertices;
+                    stats->vertexBytes += indices ? vertices : 0;
                     stats->indexBytes += indices;
                 }
-                upload.version.quads = request.data.Indices32.size() / 6;
                 upload.version.model = Voxels::VoxelModelBuilder::Upload(std::move(request.data), cmd, stats);
             }
             upload.version.dirtySince = request.dirtySince;
@@ -317,12 +331,16 @@ namespace Common {
                     continue;
                 }
                 if (upload.build) {
-                    const auto header = upload.build->ReadHeader();
+                    auto ranges = std::make_shared<Voxels::SurfaceRanges>();
+                    const auto header = upload.build->ReadHeader(ranges->water);
                     if (header.overflow)
                         throw DxException(L"GPU voxel mesh exceeded its quad capacity");
-                    upload.version.quads = header.draw.InstanceCount;
-                    if (header.commands)
+                    ranges->leaves = header.draw[1].InstanceCount;
+                    ranges->opaque = header.draw[2].InstanceCount;
+                    upload.version.quads = header.attempted;
+                    if (ranges->leaves || ranges->opaque)
                         upload.version.indirect = std::move(upload.build->mesh);
+                    upload.version.ranges = std::move(ranges);
                 }
                 // Publishing an empty version also removes the previous surface.
                 slot->second.current = std::move(upload.version);

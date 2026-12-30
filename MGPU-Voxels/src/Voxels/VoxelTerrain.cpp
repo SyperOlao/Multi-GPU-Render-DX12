@@ -3,8 +3,10 @@
 //
 
 #include "VoxelTerrain.h"
+#include "TerrainFeatures.h"
 
 #include <algorithm>
+#include <climits>
 #include <cstdlib>
 
 namespace {
@@ -89,6 +91,120 @@ namespace {
         return std::clamp(Mul(sum/total,field.gain),-Unit,Unit);
     }
 
+    // Sample along a vertical line. Cache the two interpolated XZ planes while
+    // traversing a noise cell. No samples depend on neighboring chunk residency.
+    struct VerticalField {
+        const WorldSettings& world;
+        NoiseDomain domain;
+        Axis x, z;
+        int stepY;
+        int layer = INT_MIN, lower = 0, upper = 0;
+
+        VerticalField(const WorldSettings& w, NoiseDomain field, int wx, int wz, int span, int height)
+            : world(w), domain(field), x(NoiseAxis(wx,span,3)), z(NoiseAxis(wz,span,7)), stepY(height) {}
+
+        int Plane(int y) const {
+            const auto node = [&](int i, int j) {
+                return static_cast<int>(world.Sample(domain,x.node+i,y,z.node+j) >> 19) - Unit;
+            };
+            return Mix(Mix(node(0,0),node(1,0),x.offset),Mix(node(0,1),node(1,1),x.offset),z.offset);
+        }
+
+        int At(int y) {
+            const auto [iy,v] = NoiseAxis(y,stepY,5);
+            if (iy != layer) {
+                lower = Plane(iy);
+                upper = Plane(iy+1);
+                layer = iy;
+            }
+            return Mix(lower,upper,v);
+        }
+    };
+
+    int CaveCover(int x, int z, const WorldSettings& w) {
+        // Choose whole entrance regions, then soften their borders. A random
+        // decision per voxel would turn the roof into a screen of pinholes.
+        const auto [ix,u] = NoiseAxis(x,24,3);
+        const auto [iz,v] = NoiseAxis(z,24,7);
+        const auto node = [&](int i, int j) {
+            const auto roll = w.Sample(NoiseDomain::Entrances,ix+i,0,iz+j)%100;
+            return roll < static_cast<unsigned>(w.entrancePercent) ? Unit : 0;
+        };
+        const int opening = Mix(Mix(node(0,0),node(1,0),u),Mix(node(0,1),node(1,1),u),v);
+        return Mul(w.caveDepth, Unit-Ramp(1000,2900,opening));
+    }
+
+    struct Volume {
+        const WorldSettings& world;
+        const SurfaceColumn& column;
+        VerticalField cliffs, halls, tunnelA, tunnelB;
+
+        Volume(int x, int z, const WorldSettings& w, const SurfaceColumn& c)
+            : world(w), column(c), cliffs(w,NoiseDomain::Cliffs,x,z,12,5),
+              halls(w,NoiseDomain::Caves,x,z,19,11), tunnelA(w,NoiseDomain::TunnelA,x,z,14,12),
+              tunnelB(w,NoiseDomain::TunnelB,x,z,14,12) {}
+
+        // Signed Q12 density. Zero is rock before the cave and support tests.
+        bool Rock(int y) {
+            // Extend the floor only for the support test. Output is clipped to the world.
+            if (y <= world.minY) return true;
+            if (y > world.seaLevel+world.amplitude) return false;
+            const int depth = column.baseY-y;
+            int density = depth*Unit;
+            if (column.displacement && std::abs(depth) <= column.displacement)
+                density += column.displacement*cliffs.At(y);
+            if (density < 0) return false;
+            if (density < column.cover*Unit) return true;
+
+            // Chambers occupy the high part of a broad field. Two intersecting
+            // zero bands form narrow winding tubes through and between them.
+            if (halls.At(y) > 1950) return false;
+            const int width = world.tunnelWidth*155;
+            return std::abs(tunnelA.At(y)) >= width || std::abs(tunnelB.At(y)) >= width;
+        }
+
+        // Discard one- and two-cell flakes left by a cut. A cell survives if
+        // it belongs to a vertical run of three. Both halos use global Y.
+        template<int Count>
+        std::uint32_t Mask(int first) {
+            static_assert(Count > 0 && Count+4 <= 32);
+            std::uint32_t raw = 0;
+            for (int i=0; i<Count+4; ++i)
+                if (Rock(first+i-2)) raw |= 1u << i;
+            const auto runs = raw & (raw >> 1) & (raw >> 2);
+            return (runs | (runs >> 1) | (runs >> 2)) & ((1u << Count)-1);
+        }
+    };
+
+    // Returns the number of cells available for the surface and its subsoil.
+    int ShapeVolume(int x, int z, const WorldSettings& w, SurfaceColumn& column) {
+        column.baseY = column.y;
+        const auto mountains = static_cast<unsigned>(Biome::SnowyMountains);
+        const int rock = Ramp(45,200,std::max(column.slope,column.weights[mountains]));
+        column.displacement = static_cast<std::uint8_t>(Mul(std::min(10,w.amplitude),rock));
+        column.cover = static_cast<std::uint8_t>(CaveCover(x,z,w));
+        Volume volume(x,z,w,column);
+        int top = std::min(w.seaLevel+w.amplitude, column.baseY+column.displacement);
+        // Search in small bands. The solid world floor terminates the search.
+        auto band = volume.Mask<8>(top-7);
+        while (!band) {
+            top -= 8;
+            band = volume.Mask<8>(top-7);
+        }
+        while (!(band & 0x80u)) {
+            --top;
+            band <<= 1;
+        }
+        column.y = static_cast<std::int16_t>(top);
+
+        // Look below the entire soil profile, even across a Y seam. Leave a
+        // stone ceiling and never resume a broken soil layer on a cave floor.
+        if (top < column.baseY-3) return 0;
+        int soil = 0;
+        while (soil < 4 && top-soil > w.minY && volume.Rock(top-soil-1)) ++soil;
+        return soil;
+    }
+
     struct Relief {
         int land, ridge, detail;
         int Potential() const { return land/2 + ridge/3 + detail/8; }
@@ -123,8 +239,6 @@ namespace {
         const int y = w.seaLevel + (height*w.amplitude + (height < 0 ? -Unit/2 : Unit/2))/Unit;
         SurfaceColumn column{};
         column.y = static_cast<std::int16_t>(y);
-        const int relative = w.amplitude ? (y-w.seaLevel)*Unit/w.amplitude : 0;
-        column.elevation = Byte((relative+Unit)/2);
         column.temperature = Byte(heat - std::max(0,height)/3);
         column.humidity = Byte(rain);
         column.slope = Byte(slope);
@@ -136,20 +250,29 @@ namespace {
         }
         column.weights[best] += static_cast<std::uint8_t>(remainder);
 
+        const bool volumetric = w.HasCaves();
+        const int soil = volumetric ? ShapeVolume(x,z,w,column) : 4;
+        const int relative = w.amplitude ? (column.y-w.seaLevel)*Unit/w.amplitude : 0;
+        column.elevation = Byte((relative+Unit)/2);
+        const int surfaceHeight = volumetric ? relative : height;
         column.top = BlockType::Grass;
         column.subsoil = BlockType::Dirt;
         column.soilDepth = column.biome == Biome::Forest ? 3 : 2;
-        if (w.amplitude && (column.biome == Biome::Desert || y <= w.seaLevel+1)) {
+        if (!soil) {
+            column.top = column.subsoil = BlockType::Stone;
+            column.soilDepth = 0;
+        } else if (w.amplitude && (column.biome == Biome::Desert || column.y <= w.seaLevel+1)) {
             column.top = column.subsoil = BlockType::Sand;
             column.soilDepth = 3;
         } else if (slope > 1480) {
             column.top = column.subsoil = BlockType::Stone;
             column.soilDepth = 0;
-        } else if (w.amplitude && (column.biome == Biome::SnowyMountains || height > 1800) &&
-                   height > 850 + heat/5) {
+        } else if (w.amplitude && (column.biome == Biome::SnowyMountains || surfaceHeight > 1800) &&
+                   surfaceHeight > 850 + heat/5) {
             column.top = BlockType::Snow;
             column.soilDepth = 1;
         }
+        if (soil) column.soilDepth = std::min(column.soilDepth,static_cast<std::uint8_t>(soil-1));
         return column;
     }
 
@@ -182,7 +305,7 @@ namespace Voxels {
         SurfaceTile tile{c.x,c.z,w};
         // A one-cell border gives the same gradient as a sample in the middle of a large map.
         Relief halo[n+2][n+2];
-        if (w.generatorVersion == WorldSettings::BiomeVersion) {
+        if (w.generatorVersion >= WorldSettings::BiomeVersion) {
             for (int i=0; i<n+2; ++i)
                 for (int j=0; j<n+2; ++j)
                     halo[i][j] = SampleRelief(std::int64_t(base.x)+i-1,std::int64_t(base.z)+j-1,w);
@@ -204,14 +327,40 @@ namespace Voxels {
         if (!tile || tile->chunkX != c.x || tile->chunkZ != c.z || !(tile->world == w))
             tile = std::make_shared<SurfaceTile>(Columns(c,w));
         constexpr int n = VoxelChunk::Size;
-        const int y = FirstCell(c).y;
+        const auto base = FirstCell(c);
         VoxelChunk::Cells cells{};
         for (int lx=0; lx<n; ++lx)
             for (int lz=0; lz<n; ++lz) {
                 const auto& column = tile->At(lx,lz);
-                for (int ly=0; ly<n; ++ly)
-                    cells[(lx*n+ly)*n+lz] = column.Material(y+ly,w.minY);
+                if (base.y > column.y || base.y+n-1 < w.minY) continue;
+                if (!w.HasCaves()) {
+                    for (int ly=0; ly<n; ++ly)
+                        cells[(lx*n+ly)*n+lz] = column.Material(base.y+ly,w.minY);
+                    continue;
+                }
+                Volume volume(base.x+lx,base.z+lz,w,column);
+                const auto mask = volume.Mask<n>(base.y);
+                for (int ly=0; ly<n; ++ly) {
+                    const int y = base.y+ly;
+                    if (mask & (1u<<ly))
+                        cells[(lx*n+ly)*n+lz] = column.Material(y,w.minY);
+                }
             }
+        if (w.HasFeatures()) {
+            TerrainFeatures::PlaceOre(base,*tile,cells);
+            // Use the highest rock in the complete column, even in a different
+            // Y chunk. Air under a roof stays dry. Edits are applied by GenerationQueue.
+            if (w.HasWater() && base.y <= w.seaLevel && base.y+n-1 > w.minY) {
+                const int last = std::min(n-1,w.seaLevel-base.y);
+                for (int x=0; x<n; ++x)
+                    for (int z=0; z<n; ++z) {
+                        const int first = std::max(0,tile->At(x,z).y+1-base.y);
+                        for (int y=first; y<=last; ++y)
+                            cells[(x*n+y)*n+z] = BlockType::Water;
+                    }
+            }
+            TerrainFeatures::PlacePlants(base,*tile,cells);
+        }
         return cells;
     }
 

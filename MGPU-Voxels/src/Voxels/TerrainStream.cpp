@@ -23,28 +23,57 @@ namespace Voxels {
         return {CellStatus::Unloaded, {}};
     }
 
+    const TerrainStream::Changes& TerrainStream::Edits() const {
+        static const Changes empty;
+        const auto it=edits_.find(config_.SaveKey());
+        return it==edits_.end() ? empty : it->second;
+    }
+
+    void TerrainStream::RestoreEdits(const WorldConfig& config, Changes edits) {
+        // Called before Attach/Open. The outgoing disk world has been flushed.
+        config.Validate();
+        edits_.clear();
+        if (!edits.empty()) edits_.emplace(config.SaveKey(),std::move(edits));
+        ++revision_;
+    }
+
+    void TerrainStream::UpdateView(const WorldConfig& config) {
+        config.Validate();
+        if (!(config.SaveKey()==config_.SaveKey())) throw std::logic_error("Different world");
+        // Even when Y clipping leaves the active bounds unchanged, refresh the prefetch ring.
+        if (!config.view.SameRadii(config_.view)) previous_.reset();
+        config_=config;
+        ++revision_;
+    }
+
     void TerrainStream::Open(VoxelWorld& world, const WorldConfig& config) {
         config.Validate();
-        if (!(config.world == config_.world)) world.BeginWorld();
+        if (!(config.SaveKey() == config_.SaveKey())) world.BeginWorld();
         config_ = config;
+        ++revision_;
         Reload(world);
     }
 
     bool TerrainStream::Edit(VoxelWorld& world, Cell p, BlockType type) {
+        if (config_.world.HasCaves() &&
+            p.y == config_.world.minY && type == BlockType::Air) return false;
         const auto [c, local] = Locate(p);
         if (!world.Bounds().Contains(c) || p.y < config_.world.minY || p.y > config_.world.maxY ||
             static_cast<unsigned>(type) >= BlockCount) return false;
         constexpr int n = VoxelChunk::Size;
         const int index = (local.x*n+local.y)*n+local.z;
         const auto pending = requests_.find(c);
+        auto& changes=edits_[config_.SaveKey()];
+        std::optional<BlockType> original;
         if (pending == requests_.end()) {
+            original=world.GetBlock(p);
             if (!world.SetBlock(p, type)) return false;
         } else {
             // Air on an unfilled placeholder is a real deletion. Save it before the
             // worker sees the base terrain, even when the placeholder already reads air.
-            auto& changes = edits_[config_.world][c];
-            const auto prior = changes.find(index);
-            if (prior != changes.end() && prior->second == type) return false;
+            const auto& entries = changes[c];
+            const auto prior = entries.find(index);
+            if (prior != entries.end() && prior->second.type == type) return false;
             auto& request = pending->second;
             if (request.submitted) queue_.CancelQueued(c);
             else waiting_.erase(std::remove(waiting_.begin(), waiting_.end(), c), waiting_.end());
@@ -53,7 +82,14 @@ namespace Voxels {
             request.edit = p;
             waiting_.push_back(c);
         }
-        edits_[config_.world][c][index] = type;
+        auto& entries=changes[c];
+        const auto prior=entries.find(index);
+        if (prior!=entries.end()) original=prior->second.original;
+        if (original==type) {
+            entries.erase(index);
+            if (entries.empty()) changes.erase(c);
+        } else entries[index]={type,original,!original};
+        ++revision_;
         world.PrioritizeEdit(p);
         return true;
     }
@@ -109,6 +145,8 @@ namespace Voxels {
             if (!state.loading && !active.Contains(c) && outer.Contains(c)) cache_.emplace(c, state.blocks);
 
         unsigned misses = 0;
+        const auto before=world.Bounds();
+        if (!active.Contains(before.first) || !active.Contains(before.last)) ++evictions_;
         for (const auto c : world.Resize(active.first, active.last)) {
             auto cached = cache_.extract(c);
             if (!cached.empty()) world.Replace(c, std::move(cached.mapped()));
@@ -165,14 +203,21 @@ namespace Voxels {
             return ((c.x-outer.first.x)*rows + c.y-outer.first.y)*side + c.z-outer.first.z;
         };
         for (const auto& [c,state] : world.Chunks()) keys[index(c)] = priority(c);
-        for (auto c : waiting_)
-            if (!active.Contains(c)) keys[index(c)] = priority(c);
+        // Cache both flags alongside the spatial keys to avoid probing the map
+        // on every comparison when sorting large windows.
+        std::vector<std::pair<bool, bool>> loadOrder(keys.size());
+        for (const auto& [c,request] : requests_) {
+            if (request.submitted) continue;
+            const bool background = !active.Contains(c);
+            loadOrder[index(c)] = {background, !request.edit.has_value()};
+            if (background) keys[index(c)] = priority(c);
+        }
         const auto before = [&](ChunkCoord a, ChunkCoord b) { return keys[index(a)] < keys[index(b)]; };
         world.Prioritize(before);
         std::sort(waiting_.rbegin(), waiting_.rend(), [&](ChunkCoord a, ChunkCoord b) {
-            if (active.Contains(a) != active.Contains(b)) return active.Contains(a);
-            const bool edited = requests_.at(a).edit.has_value();
-            if (edited != requests_.at(b).edit.has_value()) return edited;
+            const auto& left = loadOrder[index(a)];
+            const auto& right = loadOrder[index(b)];
+            if (left != right) return left < right;
             return before(a,b);
         });
         return misses;
@@ -183,16 +228,31 @@ namespace Voxels {
         return it == surfaces_.end() ? nullptr : it->second;
     }
 
+    std::vector<Cell> TerrainStream::ObstaclesAbove(ChunkWindow active) const {
+        std::vector<Cell> result;
+        const auto saved = edits_.find(config_.SaveKey());
+        if (saved == edits_.end()) return result;
+        constexpr int n = VoxelChunk::Size;
+        for (const auto& [c,entries] : saved->second) {
+            if (c.y <= active.last.y || !active.Contains({c.x,active.last.y,c.z})) continue;
+            const auto base = FirstCell(c);
+            for (const auto& [index,change] : entries)
+                if (change.type != BlockType::Air)
+                    result.push_back({base.x + index/(n*n),base.y + index/n%n,base.z + index%n});
+        }
+        return result;
+    }
+
     GenerationQueue::Job TerrainStream::Snapshot(const Request& request) const {
         GenerationQueue::Job job{request.ticket, config_.world};
         job.surface = Columns(request.ticket.coord);
-        const auto saved = edits_.find(config_.world);
+        const auto saved = edits_.find(config_.SaveKey());
         if (saved != edits_.end()) {
             const auto changes = saved->second.find(request.ticket.coord);
             if (changes != saved->second.end()) {
                 job.edits.reserve(changes->second.size());
-                for (const auto& [index,type] : changes->second)
-                    job.edits.push_back({static_cast<std::uint16_t>(index),type});
+                for (const auto& [index,change] : changes->second)
+                    job.edits.push_back({static_cast<std::uint16_t>(index),change.type});
             }
         }
         return job;
@@ -213,6 +273,16 @@ namespace Voxels {
                 continue;
             }
             if (result->error) std::rethrow_exception(result->error);
+            if (!result->originals.empty()) {
+                auto& chunks=edits_.at(config_.SaveKey());
+                auto& entries=chunks.at(c);
+                for (auto [index,base] : result->originals) {
+                    auto& edit=entries.at(index);
+                    if (edit.type==base) entries.erase(index);
+                    else edit={edit.type,base};
+                }
+                if (entries.empty()) chunks.erase(c);
+            }
             // Share the first valid tile across vertical layers. Cancelled jobs cannot seed this cache.
             surfaces_.try_emplace(std::make_pair(c.x,c.z), std::move(result->surface));
             if (world.Bounds().Contains(c)) {

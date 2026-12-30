@@ -48,13 +48,19 @@ namespace Voxels {
         std::vector<ChunkCoord> Resize(ChunkCoord first, ChunkCoord last);
         ChunkWindow Bounds() const { return {first_, last_}; }
         template<class Compare>
-        void Prioritize(Compare before) { std::sort(dirty_.begin(), dirty_.end(), before); }
+        void Prioritize(Compare before) {
+            std::sort(dirty_.begin(), dirty_.end(), before);
+            blockedPrefix_ = 0;
+        }
         void Replace(ChunkCoord c, VoxelChunk blocks);
         [[nodiscard]] std::uint64_t Revision(ChunkCoord c) const;
         [[nodiscard]] ChunkTicket Version(ChunkCoord c) const;
         [[nodiscard]] std::uint64_t WorldId() const { return worldId_; }
         void BeginWorld();
-        void SetLoading(ChunkCoord c, bool loading) { chunks_.at(c).loading = loading; }
+        void SetLoading(ChunkCoord c, bool loading) {
+            chunks_.at(c).loading = loading;
+            blockedPrefix_ = 0;
+        }
         void PrioritizeEdit(Cell p);
         void MarkAllDirty();
         void TrackDirtyTime(bool enabled) { trackDirtyTime_ = enabled; }
@@ -74,6 +80,8 @@ namespace Voxels {
         ChunkCoord first_, last_;
         std::map<ChunkCoord, ChunkState> chunks_;
         std::deque<ChunkCoord> dirty_;
+        // The skipped prefix cannot become ready until loading, bounds or queue order changes.
+        mutable std::size_t blockedPrefix_ = 0;
         bool trackDirtyTime_ = false;
     };
 }

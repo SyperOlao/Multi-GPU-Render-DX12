@@ -53,11 +53,13 @@ void VoxelRenderer::PrepareObjects(FrameResource& frame, const RenderScene& scen
     const auto frustum = CameraFrustum(*scene.camera);
     std::vector<ObjectConstants> constants;
     std::vector<const Voxels::SurfaceTile*> columns;
+    std::vector<Voxels::WaterDraw> water;
     for (const auto& item : scene.items) {
         const auto& desc = item.renderable;
         auto version = assets.ResolveMesh(desc.mesh);
         const auto& model = version.model;
-        if (!model && !version.indirect)
+        const auto* ranges = version.ranges.get();
+        if (!model && !version.indirect && (!ranges || ranges->water.empty()))
             continue;
 
         const bool voxel = version.layout == MeshLayout::VoxelQuads;
@@ -67,7 +69,16 @@ void VoxelRenderer::PrepareObjects(FrameResource& frame, const RenderScene& scen
             if (version.dirtySince != Profiling::TimePoint{}) assets.ObserveMainDraw(desc.mesh);
             ++frame.mainChunks;
             frame.mainQuads += version.quads;
+            // Maps show the original ground even below the water line.
+            if (ranges && !frame.showColumns) {
+                for (const auto word : ranges->water) {
+                    Voxels::WaterQuad quad{item.world.Translation(),word};
+                    const float depth = Vector3::Transform(quad.Center(),scene.camera->view).z;
+                    water.push_back({quad,depth});
+                }
+            }
         }
+        if (!model && !version.indirect) continue;
         ObjectConstants data{};
         data.World = (model ? item.world * model->scaleMatrix : item.world).Transpose();
         data.TextureTransform = item.textureTransform.Transpose();
@@ -83,11 +94,49 @@ void VoxelRenderer::PrepareObjects(FrameResource& frame, const RenderScene& scen
             const auto index = static_cast<UINT>(constants.size());
             constants.push_back(data);
             if (frame.showColumns) columns.push_back(inView ? desc.surface.get() : nullptr);
-            frame.draws.push_back(
-                {model, i, index, version.layout, desc.layer, desc.castsShadow, desc.writesNormals, inView,
-                 version.indirect});
+            DrawItem draw{model, i, index, version.layout, desc.layer, desc.castsShadow, desc.writesNormals,
+                          inView, version.indirect};
+            if (!ranges) {
+                frame.draws.push_back(draw);
+                continue;
+            }
+            // CPU index buffer: opaque, leaves. GPU packed buffer: water, leaves, opaque.
+            const UINT prefix = static_cast<UINT>(ranges->water.size());
+            if (ranges->opaque) {
+                draw.first = version.indirect ? prefix + ranges->leaves : 0;
+                draw.count = ranges->opaque;
+                frame.draws.push_back(draw);
+            }
+            if (ranges->leaves) {
+                draw.layer = RenderLayer::AlphaCutout;
+                draw.first = version.indirect ? prefix : ranges->opaque;
+                draw.count = ranges->leaves;
+                frame.draws.push_back(draw);
+            }
         }
     }
+    // Sort surfaces across chunk boundaries, including after camera rotation.
+    // FrameRing has retired the previous owner of this upload buffer.
+    // Bit 31 is free in the packed water format. Tagged instances share the
+    // same sorted draw, including spray in front of and behind the waterline.
+    const auto count = scene.weather && !frame.showColumns ? UINT(scene.weather->size()) : 0u;
+    if (!frame.effects || frame.effects->GetElementCount() < count)
+        frame.effects = std::make_shared<StructuredUploadBuffer<Voxels::EffectData>>(
+            device_,std::max(1u,(count+255u)&~255u),L"Weather instances");
+    UINT visible=0;
+    for (UINT i=0;i<count;++i) {
+        const auto& item = (*scene.weather)[i];
+        if (!frustum.Intersects(DirectX::BoundingSphere(item.center,1.6f))) continue;
+        const float depth = Vector3::Transform(item.center,scene.camera->view).z;
+        water.push_back({{item.center,0x80000000u | visible},depth});
+        frame.effects->CopyData(visible++,item.data);
+    }
+    std::sort(water.begin(),water.end());
+    frame.waterCount = static_cast<UINT>(water.size());
+    if (frame.waterCount && (!frame.water || frame.water->GetElementCount() < frame.waterCount))
+        frame.water = std::make_shared<StructuredUploadBuffer<Voxels::WaterQuad>>(
+            device_,(frame.waterCount+255u)&~255u,L"Sorted transparent instances");
+    for (UINT i=0; i<frame.waterCount; ++i) frame.water->CopyData(i,water[i].quad);
     frame.EnsureObjectCapacity(device_, static_cast<UINT>(constants.size()));
     for (UINT i = 0; i < constants.size(); ++i) {
         frame.objectBuffer->CopyData(i, constants[i]);
@@ -185,17 +234,24 @@ void VoxelRenderer::DrawLayer(const Commands& cmd, FrameResource& frame, RenderL
             continue;
         if (normals && !item.writesNormals)
             continue;
-        if (item.layout == MeshLayout::VoxelQuads) ++frame.voxelDraws;
-        const bool voxelSurface = mode == RenderMode::Opaque && item.layout == MeshLayout::VoxelQuads;
+        const bool voxel = item.layout == MeshLayout::VoxelQuads;
+        if (voxel) ++frame.voxelDraws;
         auto& pipeline = item.indirect ? pipelines_.Indirect(mode, grid)
-                       : voxelSurface ? pipelines_.VoxelSurface(grid) : pipelines_.Get(mode);
+                       : voxel ? pipelines_.VoxelSurface(mode,grid) : pipelines_.Get(mode);
         cmd->SetPipelineState(pipeline);
         cmd->SetRootConstantBufferView(StandardShaderSlot::ObjectData, *frame.objectBuffer, item.objectIndex);
-        if (voxelSurface && frame.showColumns)
+        if (voxel && !normals && !shadow && frame.showColumns)
             cmd->SetRootConstantBufferView(StandardShaderSlot::Count + 2, *frame.columnBuffer, item.objectIndex);
         if (item.indirect) {
             cmd->SetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            item.indirect->Draw(cmd->GetGraphicsCommandList().Get(), StandardShaderSlot::Count + 1);
+            const auto surface = layer == RenderLayer::AlphaCutout ? Voxels::Surface::Cutout : Voxels::Surface::Opaque;
+            item.indirect->Draw(cmd->GetGraphicsCommandList().Get(), StandardShaderSlot::Count + 1, surface, item.first);
+        } else if (voxel) {
+            const auto mesh = item.model->GetMesh(item.submesh);
+            cmd->SetVBuffer(0,1,mesh->GetVertexView());
+            cmd->SetIBuffer(mesh->GetIndexView());
+            cmd->SetPrimitiveTopology(mesh->GetPrimitiveType());
+            cmd->DrawIndexed(item.count*6,1,item.first*6);
         } else {
             item.model->GetMesh(item.submesh)->Draw(cmd);
         }
@@ -255,8 +311,16 @@ void VoxelRenderer::RecordMain(const Commands& cmd, FrameResource& frame, VoxelA
     cmd->SetRootDescriptorTable(StandardShaderSlot::AmbientMap, ambient);
     DrawLayer(cmd, frame, RenderLayer::Sky, RenderMode::SkyBox);
     DrawLayer(cmd, frame, RenderLayer::Opaque, RenderMode::Opaque, debug.showVoxelGrid);
-    DrawLayer(cmd, frame, RenderLayer::AlphaCutout, RenderMode::OpaqueAlphaDrop);
+    DrawLayer(cmd, frame, RenderLayer::AlphaCutout, RenderMode::OpaqueAlphaDrop, debug.showVoxelGrid);
     DrawLayer(cmd, frame, RenderLayer::Transparent, RenderMode::Transparent);
+    if (frame.waterCount) {
+        cmd->SetPipelineState(pipelines_.VoxelSurface(RenderMode::Transparent,debug.showVoxelGrid));
+        cmd->SetRootShaderResourceView(StandardShaderSlot::Count + 1,*frame.water);
+        cmd->SetRootShaderResourceView(StandardShaderSlot::Count + 3,*frame.effects);
+        cmd->SetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        cmd->Draw(6,frame.waterCount);
+        ++frame.voxelDraws;
+    }
 
     if (debug.view == DebugView::ShadowMap || debug.view == DebugView::Ssao) {
         auto* map = debug.view == DebugView::ShadowMap ? shadow : ambient;

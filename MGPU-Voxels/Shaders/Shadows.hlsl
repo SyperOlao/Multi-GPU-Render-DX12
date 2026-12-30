@@ -1,4 +1,7 @@
 #include "Common.hlsl"
+#ifdef LEAF_TILE
+#include "VoxelLeaves.hlsli"
+#endif
 
 struct VertexIn
 {
@@ -34,6 +37,9 @@ VertexOut VS(VertexIn vin)
 
 void PS(VertexOut pin)
 {
+#ifdef LEAF_TILE
+    ClipLeaf(blockTextures.Sample(gsamAnisotropicWrap, float3(pin.TexC, LEAF_TILE)).a);
+#else
     MaterialData matData = materialData[objectBuffer.materialIndex];
     float4 diffuseAlbedo = matData.DiffuseAlbedo;
     uint diffuseMapIndex = matData.DiffuseMapIndex;
@@ -43,5 +49,6 @@ void PS(VertexOut pin)
 #ifdef ALPHA_TEST
 
     clip(diffuseAlbedo.a - 0.3f);
+#endif
 #endif
 }

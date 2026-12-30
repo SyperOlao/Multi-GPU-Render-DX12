@@ -76,7 +76,10 @@ namespace Voxels {
             try {
                 result.surface = std::move(job.surface);
                 auto cells = generate_(job.ticket.coord, job.settings, result.surface);
-                for (const auto& edit : job.edits) cells[edit.cell] = edit.type;
+                // Return the base values in the same allocation. The owner
+                // uses them to drop changes which restore generated terrain.
+                for (auto& edit : job.edits) std::swap(cells[edit.cell],edit.type);
+                result.originals = std::move(job.edits);
                 result.blocks = VoxelChunk::Pack(cells);
             } catch (...) {
                 result.error = std::current_exception();

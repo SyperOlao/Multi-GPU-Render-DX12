@@ -10,6 +10,15 @@
 #include "ChunkNeighbors.h"
 
 namespace Voxels {
+    // Same compact ranges as VoxelMeshing.hlsl. The water rectangles are
+    // combined across all visible chunks and sorted again for each camera.
+    struct SurfaceRanges {
+        unsigned opaque = 0, leaves = 0;
+        std::vector<unsigned> water;
+
+        static SurfaceRanges Partition(GeometryGenerator::MeshData& mesh);
+    };
+
     class VoxelMesher {
     public:
         static GeometryGenerator::MeshData BuildCulling(const ChunkNeighbors& chunk);

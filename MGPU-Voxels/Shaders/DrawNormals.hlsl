@@ -1,5 +1,8 @@
 // Include common HLSL code.
 #include "Common.hlsl"
+#ifdef LEAF_TILE
+#include "VoxelLeaves.hlsli"
+#endif
 
 struct VertexIn
 {
@@ -41,6 +44,9 @@ VertexOut VS(VertexIn vin)
 
 float4 PS(VertexOut pin) : SV_Target
 {
+#ifdef LEAF_TILE
+    ClipLeaf(blockTextures.Sample(gsamAnisotropicWrap, float3(pin.TexC, LEAF_TILE)).a);
+#else
     // Fetch the material data.
     MaterialData matData = materialData[objectBuffer.materialIndex];
     float4 diffuseAlbedo = matData.DiffuseAlbedo;
@@ -52,6 +58,7 @@ float4 PS(VertexOut pin) : SV_Target
 
 #ifdef ALPHA_TEST
     clip(diffuseAlbedo.a - 0.1f);
+#endif
 #endif
 
     // Interpolating normal can unnormalize it, so renormalize it.

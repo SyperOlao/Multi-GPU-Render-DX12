@@ -13,6 +13,14 @@ namespace Voxels {
 
     class TerrainStream {
     public:
+        struct Change {
+            BlockType type;
+            std::optional<BlockType> original;
+            // A decoded delta has already been checked before publication.
+            // Only a new edit to a loading chunk needs a fallback generation.
+            bool pending = false;
+        };
+        using Changes = std::map<ChunkCoord, std::map<int, Change>>;
         static constexpr unsigned StartsPerFrame = 12;
         static constexpr unsigned PrefetchPerFrame = 4;
         static constexpr unsigned ResultsPerFrame = 12;
@@ -31,7 +39,12 @@ namespace Voxels {
         CellSample Sample(const VoxelWorld& world, Cell p) const;
         void Open(VoxelWorld& world, const WorldConfig& config);
         bool Edit(VoxelWorld& world, Cell p, BlockType type);
-        void ClearEdits() { edits_.erase(config_.world); }
+        void ClearEdits() { if (edits_.erase(config_.SaveKey())) ++revision_; }
+        const Changes& Edits() const;
+        void RestoreEdits(const WorldConfig& config, Changes edits);
+        void UpdateView(const WorldConfig& config);
+        std::uint64_t Revision() const { return revision_; }
+        std::uint64_t Evictions() const { return evictions_; }
         void Cancel(VoxelWorld& world);
         void Reload(VoxelWorld& world);
 
@@ -46,6 +59,8 @@ namespace Voxels {
         bool Idle() const { return requests_.empty() && !InFlight(); }
         std::size_t Cached() const { return cache_.size(); }
         std::shared_ptr<const SurfaceTile> Columns(ChunkCoord c) const;
+        // A roof built above the visible window still shelters the column.
+        std::vector<Cell> ObstaclesAbove(ChunkWindow active) const;
         std::size_t SurfaceCount() const { return surfaces_.size(); }
 
     private:
@@ -59,8 +74,8 @@ namespace Voxels {
         GenerationQueue::Job Snapshot(const Request& request) const;
 
         WorldConfig config_;
-        using Changes = std::map<ChunkCoord, std::map<int, BlockType>>;
-        std::map<WorldSettings, Changes> edits_;
+        std::map<std::pair<unsigned,WorldSettings>, Changes> edits_;
+        std::uint64_t revision_ = 0, evictions_ = 0;
         std::optional<ChunkCoord> previous_;
         std::map<ChunkCoord, VoxelChunk> cache_;
         std::map<std::pair<int,int>, std::shared_ptr<const SurfaceTile>> surfaces_;

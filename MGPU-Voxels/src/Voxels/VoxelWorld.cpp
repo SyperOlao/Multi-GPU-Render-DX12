@@ -14,6 +14,7 @@ namespace Voxels {
         if (first.x > last.x || first.y > last.y || first.z > last.z)
             throw std::invalid_argument("Invalid chunk range");
 
+        blockedPrefix_ = 0;
         first_ = first;
         last_ = last;
         for (auto it = chunks_.begin(); it != chunks_.end();) {
@@ -71,6 +72,7 @@ namespace Voxels {
     }
 
     void VoxelWorld::BeginWorld() {
+        blockedPrefix_ = 0;
         ++worldId_;
         for (auto& [c,state] : chunks_) {
             state.loading = false;
@@ -79,6 +81,7 @@ namespace Voxels {
     }
 
     void VoxelWorld::PrioritizeEdit(Cell p) {
+        blockedPrefix_ = 0;
         const auto [c, local] = Locate(p);
         const auto promote = [&](ChunkCoord selected) {
             const auto it = std::find(dirty_.begin(), dirty_.end(), selected);
@@ -180,16 +183,19 @@ namespace Voxels {
     }
 
     void VoxelWorld::MarkMeshQueued(const ChunkCoord c) {
-        const auto it = std::find_if(dirty_.begin(), dirty_.end(), [&](ChunkCoord p) { return CanMesh(p); });
-        if (it == dirty_.end() || !(*it == c))
+        const auto next = NextDirty();
+        if (!next || !(*next == c))
             throw std::logic_error("Expected the first dirty chunk");
 
         chunks_.at(c).dirty = false;
-        dirty_.erase(it);
+        dirty_.erase(dirty_.begin() + blockedPrefix_);
     }
     std::optional<ChunkCoord> VoxelWorld::NextDirty() const {
-        for (auto c : dirty_)
+        while (blockedPrefix_ < dirty_.size()) {
+            const auto c = dirty_[blockedPrefix_];
             if (CanMesh(c)) return c;
+            ++blockedPrefix_;
+        }
         return std::nullopt;
     }
 

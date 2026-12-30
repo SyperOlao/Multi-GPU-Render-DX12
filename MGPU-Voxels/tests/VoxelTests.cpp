@@ -5,8 +5,10 @@
 #include "App/VoxelOptions.h"
 #include "Assets/BlockTiles.h"
 #include "Rendering/ChunkVisibility.h"
+#include "Rendering/WaterSurface.h"
 #include "Voxels/VoxelRaycast.h"
 #include "Voxels/VoxelTerrain.h"
+#include "Voxels/Weather.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -16,6 +18,8 @@
 #include <random>
 #include <stdexcept>
 #include <string_view>
+
+namespace VoxelTest { void TestSaves(); }
 
 namespace {
     using namespace Voxels;
@@ -110,6 +114,19 @@ namespace {
     }
 
     void TestWorld() {
+        // A pending layer blocks itself and its neighbor, but not the rest of the queue.
+        VoxelWorld line{{0,0,0},{4,0,0}};
+        line.SetLoading({0,0,0},true);
+        line.MarkMeshQueued({2,0,0});
+        line.MarkMeshQueued({3,0,0});
+        line.PrioritizeEdit({4*n+1,1,1});
+        line.MarkMeshQueued({4,0,0});
+        Check(!line.NextDirty() && line.DirtyCount()==2, "Meshed through a loading neighbor");
+        line.SetLoading({0,0,0},false);
+        line.MarkMeshQueued({0,0,0});
+        line.MarkMeshQueued({1,0,0});
+        Check(!line.DirtyCount(), "Ready chunks were skipped after a layer finished");
+
         const auto address = Locate({-1, -n, -n-1});
         Check(address.chunk.x == -1 && address.chunk.y == -1 && address.chunk.z == -2 &&
               address.local.x == n-1 && address.local.y == 0 && address.local.z == n-1, "Negative coordinates");
@@ -221,12 +238,21 @@ namespace {
         const auto tiles = BuildTiles(false);
         const auto legacy = BuildTiles(true);
         Check(tiles == BuildTiles(false), "Texture generation changed between runs");
-        for (const auto& tile : tiles)
-            for (const auto& texel : tile) Check(texel[3] == 255, "Missing tile pixels");
+        for (const auto& layer : tiles)
+            Check(TileSide == 512 && layer.size() == TileSide*TileSide, "Expected HD block texture");
+        unsigned holes = 0;
+        for (unsigned i=0; i<TileCount; ++i)
+            for (const auto& texel : tiles[i]) {
+                if (i == unsigned(Tile::Water)) Check(texel[3] > 0 && texel[3] < 255, "Water opacity");
+                else if (i == unsigned(Tile::Leaves) && !texel[3]) ++holes;
+                else Check(texel[3] == 255, "Missing tile pixels");
+            }
+        Check(holes && holes < TileSide*TileSide/2, "Leaf mask has no gaps or no canopy");
         const auto top = TextureLayer(Type::Grass, 1);
         const auto side = TextureLayer(Type::Grass, 0);
         const auto bottom = TextureLayer(Type::Grass, -1);
         Check(tiles[top] != tiles[side] && tiles[side] != tiles[bottom], "Grass face tiles");
+        Check(tiles[bottom] == tiles[unsigned(Tile::Dirt)], "Missing soil under grass");
         Check(legacy[top] == legacy[side] && legacy[top] == legacy[bottom], "Stage 6 grass changed");
         Check(TextureLayer(Type::Wood, 1) == TextureLayer(Type::Wood, -1) &&
               TextureLayer(Type::Wood, 1) != TextureLayer(Type::Wood, 0), "Wood grain orientation");
@@ -376,8 +402,8 @@ namespace {
             Check(i == 0 ? d == 0 : i < 7 ? d == 1 : c.z > 0 && c.x > 1, "Streaming priority");
             world.MarkMeshQueued(c);
         }
-        // Keep the prefetched cell above the tallest possible peak for this profile.
-        const Cell ring{5*n, config.world.seaLevel + config.world.amplitude + 1, 0};
+        // Keep the prefetched cell above the tallest possible crown.
+        const Cell ring{5*n, 3*n-1, 0};
         Check(stream.Sample(world, ring).status == CellStatus::Pending && !stream.Sample(world, ring).block,
               "Prefetch treated as air");
         Check(stream.Sample(world, {6*n,n,0}).status == CellStatus::Unloaded &&
@@ -390,6 +416,8 @@ namespace {
         Check(stream.Follow(world,{30,0,0}) == 245 && stream.Cached() == 0, "Stale ring after jump");
 
         config.view.radiusXZ = config.view.radiusY = 1;
+        // The seam fixture starts with a solid volume for manual excavation.
+        config.world.generatorVersion = WorldSettings::BiomeVersion;
         config.world.amplitude = 0;
         config.world.seaLevel = 39;
         stream.Open(world, config);
@@ -453,6 +481,34 @@ namespace {
         stream.Follow(world,{0,1,0});
         FinishGeneration(stream,world);
         Check(stream.Sample(world,{1,-1,1}).block == Type::Air, "Eviction dropped a cached edit");
+
+        // Change distance several times at the same camera position, including mid-generation.
+        const auto generation = world.Version(center).generation;
+        const auto resize = [&](int xz, int y) {
+            auto next = config;
+            next.view.radiusXZ = xz;
+            next.view.radiusY = y;
+            stream.UpdateView(next);
+            stream.Follow(world,center);
+            Check(world.Chunks().size() == ViewSettings::WindowSize(xz,y) &&
+                  world.Version(center).generation == generation, "Distance change rebuilt the center or missed a layer");
+        };
+        resize(0,0);
+        resize(8,2);
+        Check(world.Chunks().size() == 1445, "Large window was clipped");
+        FinishGeneration(stream,world);
+        resize(128,4);
+        Check(world.Chunks().size() == 594441 && world.Bounds() == ChunkWindow{{-128,-4,-128},{128,4,128}},
+              "Maximum distance was clipped");
+        // The extra prefetch ring and the exclusive end must fit in signed cell coordinates.
+        const auto edgeCamera = Common::CameraChunk(Vector3::Zero, {INT_MIN,0,INT_MAX});
+        const auto outer = stream.Window(edgeCamera, 1);
+        Check(outer.first.x > INT_MIN/n && outer.last.z < INT_MAX/n, "Camera left no margin for prefetch");
+        stream.Pump(world,false);
+        resize(1,1);
+        FinishGeneration(stream,world,true);
+        Check(!world.IsSolid({1,-1,1}) && !world.IsSolid({1,0,1}) && stream.Cached() == 98,
+              "Changing distance lost edits or left an obsolete prefetch ring");
         stream.ClearEdits();
         stream.Reload(world);
         FinishGeneration(stream,world);
@@ -501,8 +557,15 @@ namespace {
         Check(VoxelOptions::Parse("--benchmark-large --gpu --culling").config.stage6, "Benchmark profile");
         Check(VoxelOptions::Parse("--stage6").config.stage6 && !VoxelOptions::Parse("").config.stage6, "Profiles");
         WorldConfig bad;
-        bad.world.generatorVersion = WorldSettings::BiomeVersion + 1;
+        bad.world.generatorVersion = WorldSettings::WaterVersion + 1;
         invalid([&] { bad.Validate(); });
+        for (auto field : {&WorldSettings::caveDepth,&WorldSettings::tunnelWidth,&WorldSettings::entrancePercent}) {
+            auto options = VoxelOptions::Parse("").config;
+            for (int value : {-1,101}) {
+                options.world.*field = value;
+                invalid([&] { options.Validate(); });
+            }
+        }
         bad = {};
         bad.world.noiseStep = 0;
         invalid([&] { (void)VoxelTerrain::Generate({}, bad.world); });
@@ -516,8 +579,16 @@ namespace {
         bad.view.radiusXZ = -1;
         invalid([&] { bad.Validate(); });
         bad.view.radiusXZ = 8;
-        bad.view.radiusY = 4;
+        bad.view.radiusY = ViewSettings::MaxRadiusY+1;
         invalid([&] { bad.Validate(); });
+        for (int y = 0; y <= ViewSettings::MaxRadiusY; ++y) {
+            ViewSettings view;
+            view.radiusY = y;
+            view.radiusXZ = ViewSettings::MaxRadiusXZ;
+            view.Validate();
+            ++view.radiusXZ;
+            invalid([&] { view.Validate(); });
+        }
 
         // Compare every cell, independent of chunk visitation and later eviction.
         VoxelWorld world{{-2,0,-2},{1,0,1}};
@@ -636,6 +707,7 @@ namespace {
 
     void TestBiomes() {
         auto config = Common::VoxelOptions::Parse("--seed 17").config;
+        config.world.generatorVersion = WorldSettings::BiomeVersion;
         const auto w = config.world;
         Check(w.generatorVersion == 2 && Common::VoxelOptions::Parse("--stage6").config.world.generatorVersion == 1,
               "Generator profiles");
@@ -751,6 +823,511 @@ namespace {
         FinishGeneration(stream,world,true);
         Check(world.GetBlock(edit) == Type::Ore && stream.Columns(Locate(edit).chunk)->At(0,8).top == Type::Snow,
               "Edit or generated column lost after version switch");
+    }
+
+    void TestCaves() {
+        auto config = Common::VoxelOptions::Parse("--seed 17").config;
+        config.world.generatorVersion = WorldSettings::CaveVersion;
+        const auto w = config.world;
+        Check(w.generatorVersion == 3, "Cave generator version");
+        config.view.radiusXZ = 1;
+        TerrainStream stream(config);
+        VoxelWorld world{{0,0,0},{0,0,0}};
+        const auto visit = [&](Cell p) {
+            stream.Follow(world,Locate(p).chunk);
+            FinishGeneration(stream,world);
+            // The async path may share a tile across several Y levels. Compare
+            // with independently generated chunks including every border cell.
+            for (const auto& [c,state] : world.Chunks())
+                Check(state.blocks == VoxelChunk::Pack(VoxelTerrain::Generate(c,w)), "Volume changed with load order");
+            const auto lo = world.MinCell(), end = world.EndCell();
+            for (int x=lo.x; x<end.x; ++x)
+                for (int z=lo.z; z<end.z; ++z) {
+                    const auto column = VoxelTerrain::Column(x,z,w);
+                    int run = 0;
+                    for (int y=end.y-1; y>=lo.y; --y) {
+                        const auto block = world.GetBlock({x,y,z});
+                        if (y >= column.y)
+                            Check(block == (y == column.y ? column.top : Type::Air), "Incorrect surface map");
+                        if (block != Type::Air) {
+                            ++run;
+                        } else if (run) {
+                            if (y+run+1 < end.y) Check(run >= 3, "Thin rock seam");
+                            Check(world.GetBlock({x,y+1,z}) == Type::Stone, "Soil underneath an overhang");
+                            run = 0;
+                        }
+                    }
+                }
+        };
+        visit(Arch);
+        for (int z=Arch.z-8; z<=Arch.z+8; ++z)
+            for (int y=23; y<=26; ++y)
+                Check(!world.IsSolid({Arch.x,y,z}), "Blocked arch span");
+        for (int z : {72,88})
+            Check(VoxelTerrain::Height(Arch.x,z,w) <= Arch.y, "Arch has no open end");
+        for (int x=75; x<=88; ++x)
+            Check(world.GetBlock({x,27,Arch.z}) == Type::Stone, "Broken stone arch");
+        for (int x : {73,88})
+            Check(world.IsSolid({x,Arch.y,Arch.z}), "Missing arch support");
+
+        visit(Entrance);
+        const auto mouth = VoxelTerrain::Column(Entrance.x,Entrance.z,w);
+        Check(mouth.baseY == 9 && mouth.y == -18 && mouth.top == Type::Stone &&
+              VoxelTerrain::Height(Entrance.x,Entrance.z,w) == -17, "Map missed cave floor");
+        for (int y=-17; y<=10; ++y)
+            Check(!world.IsSolid({Entrance.x,y,Entrance.z}), "Entrance sealed at Y seam");
+        for (int x=-31; x<=-13; ++x)
+            Check(!world.IsSolid({x,-12,Entrance.z}), "Entrance disconnected from chamber");
+        Check(world.GetBlock({Entrance.x,-18,Entrance.z}) == Type::Stone &&
+              !world.IsSolid({-14,-11,Entrance.z}) && world.GetBlock({-14,-10,Entrance.z}) == Type::Stone,
+              "Underground floor or ceiling material");
+        auto sealed = w;
+        sealed.entrancePercent = 0;
+        Check(VoxelTerrain::Column(Entrance.x,Entrance.z,sealed).y == mouth.baseY, "Entrance probability ignored");
+
+        visit(Tunnel);
+        for (int y=-18; y<=-15; ++y)
+            for (int x=10; x<=12; ++x)
+                for (int z=-14; z<=-12; ++z)
+                    Check(!world.IsSolid({x,y,z}), "Tunnel closed at vertical chunk seam");
+        // The first wall must have a face pointing into the tunnel, including
+        // the floor hit in the chunk below the ray origin.
+        const Vector3 eye{float(Tunnel.x),float(Tunnel.y),float(Tunnel.z)};
+        for (Cell wall : {Cell{7,-16,-13},{16,-16,-13},{11,-21,-13},{11,-11,-13},{11,-16,-15},{11,-16,-11}}) {
+            const auto sign = [](int v) { return (v>0)-(v<0); };
+            const int dx=sign(wall.x-Tunnel.x), dy=sign(wall.y-Tunnel.y), dz=sign(wall.z-Tunnel.z);
+            const auto hit = Raycast(world,eye,{float(dx),float(dy),float(dz)},{},&w);
+            Check(hit && hit->placement && hit->block.x == wall.x && hit->block.y == wall.y &&
+                  hit->block.z == wall.z && world.GetBlock(wall) == Type::Stone, "Wrong tunnel wall hit");
+            const auto [chunk,local] = Locate(wall);
+            const auto neighbors = world.Neighbors(chunk);
+            const auto faces = Faces(VoxelMesher::BuildBinaryGreedy(neighbors),neighbors.center);
+            const Face face{local.x,local.y,local.z,-dx,-dy,-dz,static_cast<int>(TextureLayer(Type::Stone,-dy))};
+            Check(std::count(faces.begin(),faces.end(),face) == 1, "Missing or duplicate interior face");
+        }
+        auto narrow = config;
+        narrow.world.tunnelWidth = 1;
+        Check(stream.Edit(world,Tunnel,Type::Ore), "Tunnel edit");
+        stream.Open(world,narrow);
+        FinishGeneration(stream,world);
+        Check(world.GetBlock(Tunnel) == Type::Stone, "Tunnel width or world identity ignored");
+        stream.Open(world,config);
+        FinishGeneration(stream,world);
+        Check(world.GetBlock(Tunnel) == Type::Ore, "Lost edit when returning to tunnel");
+        stream.ClearEdits();
+        stream.Reload(world);
+        FinishGeneration(stream,world);
+        Check(!world.IsSolid(Tunnel), "Tunnel edit did not reset");
+
+        // A flat surface with closed entrances has exactly zero density at sea level.
+        sealed.amplitude = 0;
+        sealed.seaLevel = 0;
+        sealed.caveDepth = 64;
+        sealed.minY = -19;
+        sealed.maxY = 3;
+        Check(VoxelTerrain::Height(11,-13,sealed) == 1, "Zero density must be solid");
+        const auto filled = VoxelTerrain::Generate({0,-1,-1},sealed);
+        sealed.caveDepth = 1;
+        const auto carved = VoxelTerrain::Generate({0,-1,-1},sealed);
+        Check(std::count(filled.begin(),filled.end(),Type::Air) == 0 &&
+              std::count(carved.begin(),carved.end(),Type::Air) > 0, "Cave depth ignored");
+        config.world = sealed;
+        config.world.entrancePercent = 100;
+        config.world.tunnelWidth = 8;
+        stream.Open(world,config);
+        const Cell floor{11,-19,-13};
+        stream.Follow(world,Locate(floor).chunk);
+        Check(!stream.Edit(world,floor,Type::Air), "Pending edit pierced bedrock");
+        FinishGeneration(stream,world);
+        Check(!stream.Edit(world,floor,Type::Air), "Edit pierced bedrock");
+        for (int x=-16; x<32; ++x)
+            for (int z=-32; z<16; ++z)
+                Check(world.GetBlock({x,-19,z}) == Type::Stone && !world.IsSolid({x,-20,z}) &&
+                      !world.IsSolid({x,4,z}), "Partial chunk floor or ceiling failed");
+        auto single = config.world;
+        single.minY = single.seaLevel = single.maxY = -17;
+        for (int x : {INT_MIN,INT_MAX}) {
+            const auto [c,p] = Locate({x,-17,x});
+            const auto blocks = VoxelTerrain::Generate(c,single);
+            Check(blocks[(p.x*n+p.y)*n+p.z] == Type::Stone &&
+                  std::count(blocks.begin(),blocks.end(),Type::Stone) == n*n, "Single-layer world floor");
+        }
+    }
+
+    void TestFeatures() {
+        auto config = Common::VoxelOptions::Parse("--seed 17").config;
+        config.world.generatorVersion = WorldSettings::FeatureVersion;
+        const auto w = config.world;
+        Check(w.generatorVersion == 4 && w.HasCaves() && !w.HasWater(), "Feature generator");
+        auto caves = w;
+        caves.generatorVersion = WorldSettings::CaveVersion;
+        VoxelWorld region{{-2,-2,-1},{0,1,0}};
+        std::vector<ChunkCoord> order;
+        for (const auto& pair : region.Chunks()) order.push_back(pair.first);
+        VoxelTerrain::Fill(region,w);
+
+        // Verify every cell of an isolated tree, including the eight pieces of
+        // its crown. The expected shape is in world coordinates, without clipping.
+        for (int dx=-3; dx<=3; ++dx)
+            for (int dz=-3; dz<=3; ++dz)
+                for (int h=0; h<=7; ++h) {
+                    const int r2 = dx*dx+dz*dz;
+                    const Cell p{Tree.x+dx,Tree.y+h,Tree.z+dz};
+                    const bool leaves = ((h==3 || h==5) && r2<=5) || (h==4 && r2<=10) || (h==6 && r2<=1);
+                    const auto ground = VoxelTerrain::Column(p.x,p.z,caves);
+                    const auto expected = !r2 && h<=4 ? Type::Wood : leaves ? Type::Leaves :
+                                          ground.Material(p.y,caves.minY);
+                    Check(region.GetBlock(p) == expected, "Clipped tree, extra trunk or missing leaves");
+                }
+        Check(region.GetBlock(Crown)==Type::Leaves && region.GetBlock(Shrub)==Type::Leaves &&
+              region.GetBlock({2,12,-2})==Type::Leaves && !region.IsSolid({2,13,-2}), "Shrub or crown missing");
+        for (int y=-17; y<=-13; ++y)
+            Check(region.GetBlock({Vein.x,y,Vein.z})==Type::Ore, "Broken Y seam in vein");
+
+        // Terrain may only gain vegetation in open sky and ore in deep stone.
+        // Compare independent, shared-tile and shuffled builds under several seeds.
+        std::mt19937 rng{17};
+        for (auto seed : {17u,0u,3141592653u}) {
+            auto settings = w;
+            settings.seed = caves.seed = seed;
+            std::map<ChunkCoord,VoxelChunk::Cells> original;
+            for (const auto c : order) {
+                const auto ground = VoxelTerrain::Generate(c,caves);
+                const auto& blocks = original.emplace(c,VoxelTerrain::Generate(c,settings)).first->second;
+                const auto base = FirstCell(c);
+                const auto tile = VoxelTerrain::Columns(c,settings);
+                for (int i=0; i<VoxelChunk::Volume; ++i) {
+                    const auto type = blocks[i];
+                    if (type == ground[i]) continue;
+                    const auto& col = tile.At(i/(n*n),i%n);
+                    const int y = base.y+i/n%n;
+                    if (type == Type::Ore) {
+                        Check(ground[i]==Type::Stone && y>settings.minY && col.y-y>=4, "Ore outside deep rock");
+                    } else {
+                        Check((type==Type::Wood || type==Type::Leaves) && ground[i]==Type::Air &&
+                              y>col.y && y<=settings.maxY, "Vegetation replaced terrain or entered a cave");
+                        if (type==Type::Wood)
+                            Check(col.y>settings.seaLevel && col.slope<=80 && col.biome!=Biome::Desert &&
+                                  (col.top==Type::Grass || col.top==Type::Snow), "Unsuitable tree site");
+                    }
+                }
+            }
+            std::map<std::pair<int,int>,std::shared_ptr<const SurfaceTile>> tiles;
+            for (int pass=0; pass<2; ++pass) {
+                if (!pass) std::reverse(order.begin(),order.end());
+                else std::shuffle(order.begin(),order.end(),rng);
+                for (const auto c : order)
+                    Check(VoxelTerrain::GenerateChunk(c,settings,tiles[{c.x,c.z}]) == original.at(c),
+                          "Feature depends on load order or tile reuse");
+            }
+        }
+
+        config.view.radiusXZ = config.view.radiusY = 1;
+        TerrainStream stream(config);
+        VoxelWorld world{{0,0,0},{0,0,0}};
+        stream.Reload(world);
+        const auto visit = [&](ChunkCoord c) {
+            stream.Follow(world,c);
+            FinishGeneration(stream,world,true);
+        };
+        const auto tree = Locate(Tree).chunk, ore = Locate(Vein).chunk;
+        visit(tree);
+        Check(world.GetBlock(Crown)==Type::Leaves && stream.Edit(world,Crown,Type::Air), "Remove remote leaf");
+        visit(ore);
+        Check(world.GetBlock(Vein)==Type::Ore && stream.Edit(world,Vein,Type::Air), "Mine vein");
+        visit({80,1,-70});
+        visit(Locate(Crown).chunk);
+        Check(!world.IsSolid(Crown) && world.GetBlock(Tree)==Type::Wood &&
+              world.GetBlock({-17,16,0})==Type::Leaves, "Crown edit lost or neighboring tree damaged");
+        visit(ore);
+        Check(!world.IsSolid(Vein) && world.GetBlock({2,-17,8})==Type::Ore, "Vein edit lost after eviction");
+        stream.ClearEdits();
+        stream.Reload(world);
+        FinishGeneration(stream,world);
+        Check(world.GetBlock(Vein)==Type::Ore, "Vein missing after reset");
+        visit(tree);
+        Check(world.GetBlock(Crown)==Type::Leaves, "Crown missing after reset");
+
+        // With identical flat rock and no cavities, changing seed must still
+        // change the veins. The floor must survive even in a one-layer world.
+        auto flat = w;
+        flat.seaLevel = 0;
+        flat.amplitude = 0;
+        flat.entrancePercent = 0;
+        flat.caveDepth = 64;
+        const auto rock = VoxelTerrain::Generate(ore,flat);
+        ++flat.seed;
+        Check(std::count(rock.begin(),rock.end(),Type::Ore)>0 &&
+              rock!=VoxelTerrain::Generate(ore,flat), "Vein seed ignored");
+        flat.seaLevel = flat.minY = flat.maxY = -7;
+        for (int x : {INT_MIN,-1,0,INT_MAX}) {
+            const auto c = Locate({x,-7,x}).chunk;
+            const auto cells = VoxelTerrain::Generate(c,flat);
+            Check(std::count(cells.begin(),cells.end(),Type::Stone)==n*n &&
+                  std::count(cells.begin(),cells.end(),Type::Air)==n*n*(n-1), "Features pierced flat bedrock");
+            auto shallow = w;
+            shallow.minY = -19;
+            shallow.amplitude = 5;
+            shallow.maxY = 12;
+            const auto surface = VoxelTerrain::Generate(Locate({x,0,x}).chunk,shallow);
+            for (int i=0; i<VoxelChunk::Volume; ++i)
+                if (i/n%n > shallow.maxY)
+                    Check(surface[i]==Type::Air, "Feature above partial world ceiling");
+        }
+    }
+
+    void TestWater() {
+        auto config = Common::VoxelOptions::Parse("--seed 17").config;
+        const auto w = config.world;
+        Check(w.generatorVersion == 5 && w.HasFeatures() && w.HasWater(), "Default water generator");
+        // Compare every cell with the dry generator. Reuse the same surface
+        // cache across changes of version and across non-aligned sea levels.
+        unsigned wet = 0, dry = 0;
+        for (int level : {7,0,-1,16}) {
+            auto lake = w;
+            lake.seaLevel = level;
+            auto land = lake;
+            land.generatorVersion = WorldSettings::FeatureVersion;
+            for (int x : {-4,-3,-2}) for (int z : {1,2}) {
+                std::shared_ptr<const SurfaceTile> surface;
+                for (int y : {1,0,-1,-2,-3}) {
+                    const ChunkCoord c{x,y,z};
+                    const auto before = VoxelTerrain::GenerateChunk(c,land,surface);
+                    const auto after = VoxelTerrain::GenerateChunk(c,lake,surface);
+                    for (int i=0; i<VoxelChunk::Volume; ++i) {
+                        const int h = surface->At(i/(n*n),i%n).y;
+                        const int wy = y*n+i/n%n;
+                        const bool submerged = wy > h && wy <= level;
+                        Check(after[i] == (submerged ? Type::Water : before[i]), "Water leaked or missed a column");
+                        wet += submerged;
+                        dry += wy < h && wy <= level && before[i] == Type::Air;
+                    }
+                }
+            }
+        }
+        Check(wet && dry, "No lake or covered cave in fixture");
+        VoxelWorld region{{-4,-2,1},{-2,1,2}};
+        VoxelTerrain::Fill(region,w);
+        for (int dx : {-1,0}) for (int dz : {-1,0})
+            Check(region.GetBlock({Lake.x+dx,7,Lake.z+dz}) == Type::Water, "Lake seam");
+        for (int y = -28; y <= 7; ++y)
+            Check(region.GetBlock({Pool.x,y,Pool.z}) == Type::Water, "Deep water seam");
+        const Vector3 down{0,-1,0}, eye{-22,12,32};
+        const auto top = Raycast(region,eye,down);
+        const auto bed = Raycast(region,eye,down,{},&w,WaterPick::Through);
+        const auto below = Raycast(region,{-22,2,32},down,{},&w,WaterPick::Through);
+        Check(top && top->block.y==7 && top->placement && top->placement->y==8 &&
+              bed && bed->block.y==-29 && bed->placement && bed->placement->y==-28 &&
+              below && below->block.y==-29, "Water picking or placement failed");
+        Check(!Raycast(region,{-22,2,32},{0,1,0},{},&w,WaterPick::Through), "Picked water from below");
+
+        VoxelWorld seam{{0,0,0},{1,0,0}};
+        seam.SetBlock({15,1,1},Type::Stone);
+        seam.SetBlock({16,1,1},Type::Water);
+        const auto check = [&](unsigned left, unsigned right) {
+            for (int x : {0,1}) {
+                const auto neighbors = seam.Neighbors({x,0,0});
+                auto mesh = VoxelMesher::BuildBinaryGreedy(neighbors);
+                Check(mesh.Indices32.size()/6 == (x ? right : left) &&
+                      Faces(mesh,neighbors.center) == Faces(VoxelMesher::BuildCulling(neighbors),neighbors.center),
+                      "Missing shore or internal water wall");
+            }
+        };
+        check(6,5);
+        Drain(seam);
+        Check(seam.SetBlock({15,1,1},Type::Water) && seam.DirtyCount()==2, "Stone to water missed neighbor");
+        check(5,5);
+        Drain(seam);
+        Check(seam.SetBlock({15,1,1},Type::Leaves) && seam.DirtyCount()==2, "Leaves missed neighbor");
+        check(6,5);
+        auto mesh = VoxelMesher::BuildBinaryGreedy(seam.Neighbors({1,0,0}));
+        const auto ranges = SurfaceRanges::Partition(mesh);
+        Check(mesh.Indices32.empty() && ranges.water.size()==5, "Water entered solid draw");
+        std::vector<WaterDraw> draws;
+        for (float z : {0.f,-16.f,16.f}) for (unsigned word : ranges.water) {
+            WaterQuad quad{{16,0,z},word};
+            draws.push_back({quad,quad.Center().z});
+        }
+        std::sort(draws.begin(),draws.end());
+        Check(draws.front().depth==17.5f && draws.back().depth==-15.5f, "Water depth sorting");
+        for (unsigned i=1;i<draws.size();++i)
+            Check(draws[i-1].depth>=draws[i].depth, "Water surfaces out of order");
+
+        config.view.radiusXZ = config.view.radiusY = 1;
+        TerrainStream stream(config);
+        VoxelWorld world{{0,0,0},{0,0,0}};
+        stream.Reload(world);
+        const auto visit = [&](ChunkCoord c) {
+            stream.Follow(world,c);
+            FinishGeneration(stream,world,true);
+        };
+        visit(Locate(Lake).chunk);
+        Check(stream.Edit(world,Lake,Type::Air), "Remove water");
+        visit({40,0,-60});
+        visit(Locate(Lake).chunk);
+        Check(!world.IsSolid(Lake) && world.GetBlock({-49,7,32})==Type::Water, "Static water refilled");
+        stream.ClearEdits();
+        stream.Reload(world);
+        FinishGeneration(stream,world);
+        Check(world.GetBlock(Lake)==Type::Water, "Lake reset failed");
+    }
+
+    void TestWeather() {
+        using Kind = EffectKind;
+        using Sky = Precipitation;
+        using Vec = DirectX::SimpleMath::Vector3;
+        using Options = Common::VoxelOptions;
+        const auto config = Options::Parse("--seed 17 --weather rain --no-waterfalls").config;
+        Check(config.weather.mode==Sky::Rain && !config.weather.waterfalls &&
+              config.world==Options::Parse("--weather auto").config.world, "Weather changed world identity");
+        for (auto args : {"--weather rain --benchmark", "--benchmark-large --weather snow", "--stage6"})
+            Check(!Options::Parse(args).config.weather.Enabled(), "Weather in reference scene");
+
+        TerrainStream stream(config);
+        VoxelWorld world{{0,0,0},{1,1,0}};
+        for (int x=0;x<32;++x) for (int z=0;z<16;++z)
+            world.SetBlock({x,7,z},x<16 ? Type::Stone : Type::Water);
+        const Vec eye{16,10,8};
+        const auto run = [](Weather& fx, int ticks, Vec camera) {
+            for (int i=0;i<ticks;++i) fx.Update(Weather::Step,camera,{});
+        };
+        const auto count = [](const Weather& fx, Kind k) {
+            return std::count_if(fx.Sprites().begin(),fx.Sprites().end(),
+                [&](const WeatherSprite& s){return s.data.kind==float(k);});
+        };
+        Weather rain, twin;
+        auto settings = config.weather;
+        settings.windSpeed = 0;
+        for (auto fx : {&rain,&twin}) {
+            fx->Configure(settings);
+            fx->Publish(world,stream);
+        }
+        run(rain,120,eye);
+        for (int i=0;i<60;++i) twin.Update(2*Weather::Step,eye,{});
+        Check(count(rain,Kind::Rain)>0 && count(rain,Kind::Ring)>0 && count(rain,Kind::Spray)>0,
+              "Rain needs water ripples and ground splashes");
+        Check(rain.Ticks()==120 && twin.Ticks()==120 && rain.Sprites().size()==twin.Sprites().size(),
+              "Weather depends on frame duration");
+        twin.Update(0,eye-Vec{16,0,0},{16,0,0});
+        for (size_t i=0;i<rain.Sprites().size();++i) {
+            const auto& a=rain.Sprites()[i];
+            const auto& b=twin.Sprites()[i];
+            Check(a.center-Vec{16,0,0}==b.center && a.data.kind==b.data.kind && a.data.along==b.data.along,
+                  "Particle changed world position on rebase");
+        }
+
+        // Add a one-block roof across x=16 while rain is already falling.
+        const auto roof = [&](Type type) {
+            for (int x=0;x<32;++x) for (int z=0;z<16;++z) world.SetBlock({x,12,z},type);
+        };
+        roof(Type::Leaves);
+        const auto hit = TraceMotion(world,{}, {15,20,8},{0,-14,0});
+        Check(hit && hit->type==Type::Leaves && std::abs(hit->fraction-7.5f/14)<1.e-6f,
+              "Swept motion missed first cell");
+        Check(TraceMotion(world,{16,0,0},{0,13,8},{0,-.5f,0}).has_value() &&
+              !TraceMotion(world,{16,0,0},{0,13,8},{0,-.49f,0}),"Wrong segment end");
+        for (auto mode : {Sky::Rain,Sky::Snow}) {
+            settings.mode=mode;
+            rain.Configure(settings);
+            rain.Publish(world,stream);
+            run(rain,300,eye);
+            Check(count(rain,mode==Sky::Rain ? Kind::Rain : Kind::Snow)>0, "Empty sky");
+            for (const auto& s : rain.Sprites()) Check(s.center.y>=12.5f,"Precipitation under roof");
+        }
+        Check(count(rain,Kind::Melt)>0 && world.GetBlock({16,12,8})==Type::Leaves, "Snow changed foliage");
+        roof(Type::Air);
+        world.SetLoading({0,1,0},true);
+        rain.Publish(world,stream);
+        run(rain,360,eye);
+        bool below = false;
+        for (const auto& s : rain.Sprites()) {
+            Check(s.center.x>=15.5f,"Precipitation in pending column");
+            below |= s.center.y<12.5f;
+        }
+        Check(below,"Removed roof still blocked snow");
+        world.SetLoading({0,1,0},false);
+        settings.intensity=0;
+        rain.Configure(settings);
+        Check(rain.Sprites().empty() && !rain.ParticleCount(),"Zero intensity left particles");
+
+        // A raised pool at the chunk corner spills east through the Y seam.
+        world.SetBlock({15,23,8},Type::Water);
+        for (auto block : {Cell{14,23,8},Cell{15,23,7},Cell{15,23,9}})
+            world.SetBlock(block,Type::Stone);
+        Weather fall;
+        WeatherSettings springs;
+        springs.waterfalls=true;
+        fall.Configure(springs);
+        fall.Publish(world,stream);
+        run(fall,3,eye);
+        Check(fall.Falls().size()==1 && fall.Falls()[0].Drop()==16 &&
+              fall.Falls()[0].impact.x==16 && count(fall,Kind::Stream)>16 &&
+              count(fall,Kind::Foam)==1 && count(fall,Kind::Ring)==1, "Missing waterfall or foam");
+        const auto tall = count(fall,Kind::Spray);
+        // A log interrupts the fall without adding a second rocky ledge.
+        world.SetBlock({16,19,8},Type::Wood);
+        fall.Publish(world,stream);
+        run(fall,60,eye);
+        Check(fall.Falls().size()==1 && fall.Falls()[0].Drop()==4 &&
+              !count(fall,Kind::Foam) && count(fall,Kind::Spray)>0, "Stale splash after edit");
+        fall.Reset();
+        fall.Publish(world,stream);
+        run(fall,3,eye);
+        for (const auto& s : fall.Sprites()) Check(s.center.y>=19.5f,"Splash born below new landing");
+        Check(count(fall,Kind::Spray)<tall,"Shorter fall did not reduce splash");
+        fall.Configure({});
+        Check(fall.Sprites().empty() && fall.Falls().empty() && !fall.ParticleCount(), "Stale waterfall");
+
+        stream.Reload(world);
+        const auto visit = [&](ChunkCoord c) {
+            stream.Follow(world,c);
+            FinishGeneration(stream,world,true);
+            fall.Publish(world,stream);
+        };
+        const auto checkSource = [&](int y) {
+            int found=0;
+            for (const auto& f : fall.Falls())
+                if (f.source.x==22 && f.source.y==24 && f.source.z==29) {
+                    ++found;
+                    Check(f.impact.x==21 && f.impact.z==29 && f.impact.y==y, "Spring changed position");
+                }
+            Check(found==1,"Missing or duplicate spring");
+        };
+        springs.mode=Sky::Auto;
+        fall.Configure(springs);
+        visit({0,1,1});
+        checkSource(7);
+        const Cell obstruction{21,16,29};
+        Check(stream.Edit(world,obstruction,Type::Stone),"Cannot obstruct natural spring");
+        fall.Publish(world,stream);
+        checkSource(16);
+        Check(stream.Edit(world,obstruction,Type::Air),"Cannot restore natural spring");
+        visit({40,1,-20});
+        visit({0,1,1});
+        checkSource(7);
+        run(fall,60,{16,15,12});
+        Check(fall.SnowFraction()==0 && count(fall,Kind::Rain)>0, "Expected rain in plains");
+        run(fall,1,{32,25,24});
+        Check(fall.SnowFraction()>0 && fall.SnowFraction()<.1f,"Abrupt climate transition");
+        run(fall,180,{32,25,24});
+        Check(fall.SnowFraction()>.95f && count(fall,Kind::Snow)>0, "Expected mountain snow");
+
+        // A high, windless storm keeps enough drops airborne to fill the pool.
+        springs.mode=Sky::Rain;
+        springs.windSpeed=0;
+        springs.intensity=100;
+        fall.Configure(springs);
+        run(fall,180,{16,60,12});
+        Check(fall.ParticleCount()==Weather::MaxParticles,"Particle limit ineffective");
+        springs.waterfalls=false;
+        fall.Configure(springs);
+        visit({-3,0,2});
+        run(fall,90,{-48,11,32});
+        bool ripples=false;
+        for (const auto& s : fall.Sprites())
+            if (s.data.kind==float(Kind::Ring) && std::abs(s.center.x+48)<3 && std::abs(s.center.z-32)<3)
+                ripples=true;
+        Check(ripples && world.GetBlock({-48,7,32})==Type::Water, "No rain on reference lake");
     }
 
     void TestGeneration() {
@@ -996,6 +1573,11 @@ int main(int argc, char** argv) {
         else if (suite == "Scheduler") TestScheduler();
         else if (suite == "Generation") TestGeneration();
         else if (suite == "Biomes") TestBiomes();
+        else if (suite == "Caves") TestCaves();
+        else if (suite == "Features") TestFeatures();
+        else if (suite == "Water") TestWater();
+        else if (suite == "Weather") TestWeather();
+        else if (suite == "Saves") TestSaves();
         else if (suite == "MeshBenchmark") { MeshBenchmark(); return 0; }
         else if (suite == "Benchmark") Benchmark();
         else throw std::runtime_error("Unknown VoxelTests suite");

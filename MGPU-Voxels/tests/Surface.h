@@ -8,6 +8,13 @@
 
 namespace VoxelTest {
     using namespace Voxels;
+    // Version 3, seed 17, default terrain settings.
+    inline constexpr Cell Arch{81,24,80}, Entrance{-22,5,35}, Tunnel{11,-16,-13};
+    // Version 4, seed 17. Crown is diagonally across three chunk seams from Tree.
+    inline constexpr Cell Tree{-17,11,-2}, Crown{-16,16,0}, Shrub{2,11,-2}, Vein{2,-16,8};
+    // Version 5. A shallow lake crossing X and Z, and a deep column crossing Y.
+    inline constexpr Cell Lake{-48,7,32}, Pool{-22,7,32};
+
     inline void Check(bool ok, const char* message) {
         if (!ok) throw std::runtime_error(message);
     }

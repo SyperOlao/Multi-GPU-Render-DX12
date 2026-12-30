@@ -2,10 +2,11 @@
 #include <charconv>
 #include <random>
 #include <stdexcept>
+#include <string>
 
 namespace Voxels {
     void WorldSettings::Validate() const {
-        if (generatorVersion != 1 && generatorVersion != BiomeVersion)
+        if (generatorVersion < 1 || generatorVersion > WaterVersion)
             throw std::invalid_argument("Unsupported generator version.");
         if (minY < -2048 || maxY > 2047 || minY > maxY)
             throw std::invalid_argument("Expected -2048 <= min Y <= max Y <= 2047.");
@@ -15,6 +16,10 @@ namespace Voxels {
             throw std::invalid_argument("Noise step must be between 2 and 256 blocks.");
         if (amplitude < 0 || amplitude > seaLevel - minY || amplitude > maxY - seaLevel)
             throw std::invalid_argument("Sea level +/- amplitude must fit the Y bounds.");
+        if (HasCaves() &&
+            (caveDepth < 1 || caveDepth > 64 || tunnelWidth < 1 || tunnelWidth > 8 ||
+             entrancePercent < 0 || entrancePercent > 100))
+            throw std::invalid_argument("Expected depth 1..64, width 1..8 and entrance chance 0..100%.");
     }
 
     std::uint32_t WorldSettings::Sample(NoiseDomain domain, int x, int y, int z) const {
@@ -31,12 +36,9 @@ namespace Voxels {
     }
 
     void ViewSettings::Validate() const {
-        if (radiusXZ < 0 || radiusXZ > 8 || radiusY < 0 || radiusY > 4)
-            throw std::invalid_argument("Chunk radius XZ must be 0..8 and Y must be 0..4.");
-        // Bound the resident window independently of the worker and upload queues.
-        const int side = 2 * radiusXZ + 1;
-        if (side * side * (2 * radiusY + 1) > 512)
-            throw std::invalid_argument("Reduce the radii to at most 512 chunks per window.");
+        if (radiusXZ < 0 || radiusXZ > MaxRadiusXZ || radiusY < 0 || radiusY > MaxRadiusY)
+            throw std::invalid_argument("Chunk radius XZ must be 0.." + std::to_string(MaxRadiusXZ) +
+                                        " and Y must be 0.." + std::to_string(MaxRadiusY) + ".");
         if (lod < 0 || lod > 2 || fpsLimit < 0 ||
             (gpuTargetPercent && (*gpuTargetPercent < 0 || *gpuTargetPercent > 100)))
             throw std::invalid_argument("Invalid LOD, FPS limit or GPU target.");
@@ -45,6 +47,12 @@ namespace Voxels {
     void WorldConfig::Validate() const {
         world.Validate();
         view.Validate();
+        if (!slot || slot>999999)
+            throw std::invalid_argument("World slot must be 1..999999.");
+        if (weather.mode < Precipitation::Clear || weather.mode > Precipitation::Auto ||
+            weather.intensity < 0 || weather.intensity > 100 || weather.windSpeed < 0 ||
+            weather.windSpeed > 12 || weather.windAngle < 0 || weather.windAngle > 359)
+            throw std::invalid_argument("Weather: intensity 0..100, wind speed 0..12, angle 0..359.");
         if (stage6 && (!(world == WorldSettings{}) || view.radiusXZ != 3 || view.radiusY != 0))
             throw std::invalid_argument("The stage 6 profile has fixed world and streaming settings.");
     }

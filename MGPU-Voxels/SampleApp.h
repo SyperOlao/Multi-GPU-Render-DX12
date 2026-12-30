@@ -3,6 +3,7 @@
 #include "FrameResource.h"
 #include "App/VoxelBenchmark.h"
 #include "App/VoxelOptions.h"
+#include "Voxels/WorldSave.h"
 #include "Profiling/Profiler.h"
 #include "Scene/Scene.h"
 #include "Scene/SceneModules.h"
@@ -24,6 +25,12 @@ namespace Common {
         void Update(const GameTimer& timer) override;
         void Draw(const GameTimer& timer) override;
         bool CanRender() const;
+        void Save(bool force=false);
+        bool FlushSave(HWND owner,bool closing);
+        void ChangeWorld(HWND owner);
+        void ChangeDistance(int step);
+        std::wstring DistanceStatus() const;
+        std::wstring SaveStatus() const;
         std::shared_ptr<GCommandQueue> graphics_;
         std::unique_ptr<VoxelAssets> assets_;
         Scene scene_;
@@ -35,6 +42,7 @@ namespace Common {
         FrameResource* prepared_ = nullptr;
         DebugOptions debug_;
         VoxelOptions options_;
+        std::unique_ptr<Voxels::WorldSave> save_;
         std::unique_ptr<VoxelBenchmark> benchmark_;
         std::unique_ptr<Profiling::Profiler> profiler_;
         bool ready_ = false;

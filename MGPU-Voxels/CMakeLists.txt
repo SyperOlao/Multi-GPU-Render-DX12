@@ -62,6 +62,10 @@ target_link_libraries(Graphics PUBLIC Allocator Utils)
 target_link_libraries(Common PUBLIC Graphics)
 
 add_library(VoxelGeometry STATIC
+    src/Voxels/WorldSave.h
+    src/Voxels/WorldSave.cpp
+    src/Voxels/Weather.h
+    src/Voxels/Weather.cpp
     src/Assets/BlockTiles.cpp
     src/Assets/BlockTiles.h
     src/Rendering/GpuMesher.cpp
@@ -73,6 +77,8 @@ add_library(VoxelGeometry STATIC
     src/Voxels/TerrainStream.h
     src/Voxels/TerrainStream.cpp
     src/Voxels/SurfaceTile.h
+    src/Voxels/TerrainFeatures.h
+    src/Voxels/TerrainFeatures.cpp
     src/Voxels/BlockRegistry.h
     src/Voxels/WorldSettings.cpp
     src/Voxels/WorldSettings.h
@@ -96,16 +102,17 @@ target_link_libraries(VoxelGeometry PUBLIC Common)
 
 include(CTest)
 if(BUILD_TESTING)
-    add_executable(VoxelTests tests/VoxelTests.cpp)
+    add_executable(VoxelTests tests/VoxelTests.cpp tests/WorldSaveTests.cpp)
     target_link_libraries(VoxelTests PRIVATE VoxelGeometry)
     add_executable(VoxelGpuTests tests/GpuMesherTests.cpp)
     target_link_libraries(VoxelGpuTests PRIVATE VoxelGeometry)
     add_dependencies(VoxelTests VoxelGpuTests)
     add_test(NAME VoxelGpuMeshing COMMAND VoxelGpuTests WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
     set_tests_properties(VoxelGpuMeshing PROPERTIES TIMEOUT 90)
-    foreach(suite IN ITEMS Palette Materials World Meshing Binary Visibility Streaming Streaming3D Generation Scheduler Settings Biomes)
+    foreach(suite IN ITEMS Palette Materials World Meshing Binary Visibility Streaming Streaming3D Generation Scheduler Settings Biomes Caves Features Water Weather Saves)
         add_test(NAME Voxel${suite} COMMAND VoxelTests ${suite})
     endforeach()
+    set_tests_properties(VoxelMaterials PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
 function(add_sample target source_dir runtime resource_target)
@@ -147,6 +154,7 @@ function(add_sample target source_dir runtime resource_target)
 endfunction()
 
 add_sample(MGPU-Voxels "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>" VoxelResources)
+target_link_libraries(MGPU-Voxels PRIVATE comctl32)
 if(VOXEL_PROFILER)
     add_subdirectory(src/Profiling)
     target_link_libraries(MGPU-Voxels PRIVATE VoxelProfiler)
@@ -185,6 +193,7 @@ target_sources(MGPU-Voxels PRIVATE
     src/Assets/VoxelAssets.cpp
     src/Assets/VoxelAssets.h
     src/Rendering/ChunkVisibility.h
+    src/Rendering/WaterSurface.h
     src/Rendering/VoxelRenderer.cpp
     src/Rendering/VoxelRenderer.h
     src/Rendering/VoxelPipelines.cpp

@@ -3,6 +3,8 @@
 #include "App/WorldDialog.h"
 #include "GDeviceFactory.h"
 #include "Modules/Voxels/VoxelModule.h"
+#include <algorithm>
+#include <filesystem>
 #include <windowsx.h>
 #include "Window.h"
 
@@ -21,10 +23,12 @@ namespace Common {
 
     SampleApp::SampleApp(HINSTANCE instance, VoxelOptions options)
         : D3DApp(instance), options_(options) {
-        mainWindowCaption = L"MGPU-Voxels";
+        mainWindowCaption = L"MGPU-Voxels [HD " + std::to_wstring(Voxels::TileSide) + L"]";
     }
 
     SampleApp::~SampleApp() {
+        // WM_CLOSE normally drains the writer while the user can still retry.
+        if (ready_ && save_) save_->Flush(voxels_->Terrain(),voxels_->Viewpoint(scene_,*save_));
         ready_ = false;
         voxels_ = nullptr;
         if (graphics_)
@@ -36,6 +40,32 @@ namespace Common {
     }
 
     bool SampleApp::Initialize() {
+        // CLion and Explorer can start the same executable in different directories.
+        // The build puts both common engine assets and block atlases next to the executable.
+        namespace fs = std::filesystem;
+        if (!fs::exists(L"Data/Textures/Blocks/terrain.png") || !fs::exists(L"Data/Textures/skymap.dds")) {
+            std::wstring path(32768, L'\0');
+            const auto length = GetModuleFileNameW(nullptr, path.data(), DWORD(path.size()));
+            if (length && length < path.size()) {
+                path.resize(length);
+                fs::current_path(fs::path(path).parent_path());
+            }
+        }
+        if (!options_.config.stage6) {
+            const auto requested=options_.config;
+            const auto root=Voxels::WorldSave::DefaultRoot();
+            try {
+                save_=std::make_unique<Voxels::WorldSave>(root,requested,options_.resume);
+            } catch (const std::exception& e) {
+                const auto message=AnsiToWString(e.what())+L"\n\n"+root.wstring()+
+                    L"\n\nNo world was overwritten. Check the files or select a different --seed and --slot.";
+                MessageBoxW(nullptr,message.c_str(),L"MGPU-Voxels - cannot open save",MB_OK | MB_ICONERROR);
+                return false;
+            }
+            options_.config=save_->Config();
+            if (options_.overrideWeather) options_.config.weather.mode=requested.weather.mode;
+            if (options_.disableFalls) options_.config.weather.waterfalls=false;
+        }
         if (!D3DApp::Initialize())
             return false;
         auto device = GDeviceFactory::GetDevice();
@@ -53,6 +83,7 @@ namespace Common {
         if (options_.gpu) voxels_->ToggleGpuMeshing();
         modules_.AttachAll(scene_, *assets_);
         camera = scene_.ActiveCamera();
+        if (save_) voxels_->Restore(scene_,options_.config,*save_);
         auto uploads = assets_->RecordUploads(cmd);
         const auto fence = graphics_->ExecuteCommandList(cmd);
         assets_->MarkSubmitted(std::move(uploads), fence);
@@ -68,7 +99,82 @@ namespace Common {
         }
 #endif
         ready_ = true;
+        Save(true);
         return true;
+    }
+
+    void SampleApp::Save(bool force) {
+        if (save_) save_->Update(voxels_->Terrain(),voxels_->Viewpoint(scene_,*save_),force);
+    }
+
+    std::wstring SampleApp::SaveStatus() const {
+        if (!save_) return {};
+        auto status=L"    Slot "+std::to_wstring(options_.config.slot);
+        if (!save_->Error().empty()) return status+L"    SAVE ERROR - F12 retry";
+        if (save_->Busy()) return status+L"    Saving";
+        return status+(save_->Dirty() ? L"    * F12 Save" : L"    Saved");
+    }
+
+    bool SampleApp::FlushSave(HWND owner,bool closing) {
+        while (save_ && !save_->Flush(voxels_->Terrain(),voxels_->Viewpoint(scene_,*save_))) {
+            const auto message=save_->Error()+(closing
+                ? "\n\nYes - retry. No - quit without saving. Cancel - keep playing."
+                : "\n\nRetry or cancel. Your edits are still in memory.");
+            const auto answer=MessageBoxA(owner,message.c_str(),"MGPU-Voxels - save failed",
+                MB_ICONWARNING | (closing ? MB_YESNOCANCEL | MB_DEFBUTTON3 : MB_RETRYCANCEL));
+            if (closing && answer==IDNO) { save_.reset(); return true; }
+            if (answer!=IDYES && answer!=IDRETRY) return false;
+        }
+        return true;
+    }
+
+    void SampleApp::ChangeWorld(HWND owner) {
+        auto config=options_.config;
+        bool streaming = voxels_->Streaming();
+        if (!EditWorldConfig(owner,config,streaming)) return;
+        const bool changedRadii = !config.view.SameRadii(options_.config.view);
+        const bool changedStreaming = streaming != voxels_->Streaming();
+        try {
+            if (config.SaveKey()==options_.config.SaveKey()) voxels_->OpenWorld(config);
+            else {
+                // Validate the target before leaving the current world.
+                auto next=std::make_unique<Voxels::WorldSave>(Voxels::WorldSave::DefaultRoot(),config,false);
+                if (!FlushSave(owner,false)) return;
+                const auto& previous=options_.config;
+                // An unchanged control inherits the destination world's saved value.
+                if (!changedRadii) config.view=next->Config().view;
+                const auto& sky=previous.weather;
+                if (config.weather.mode==sky.mode && config.weather.intensity==sky.intensity &&
+                    config.weather.windAngle==sky.windAngle && config.weather.windSpeed==sky.windSpeed &&
+                    config.weather.waterfalls==sky.waterfalls) config.weather=next->Config().weather;
+                voxels_->Restore(scene_,config,*next);
+                save_=std::move(next);
+            }
+            if (changedStreaming || changedRadii) voxels_->SetStreaming(streaming);
+            options_.config=config;
+            Save(true);
+        } catch (const std::exception& e) {
+            MessageBoxA(owner,e.what(),"MGPU-Voxels - cannot open world",MB_OK | MB_ICONERROR);
+        }
+    }
+
+    void SampleApp::ChangeDistance(int step) {
+        if (options_.config.stage6) return;
+        auto& view = options_.config.view;
+        const int radius = std::clamp(view.radiusXZ + step, 0, view.MaxRadiusXZ);
+        if (radius != view.radiusXZ) {
+            view.radiusXZ = radius;
+            voxels_->OpenWorld(options_.config);
+        }
+        voxels_->SetStreaming(true);
+    }
+
+    std::wstring SampleApp::DistanceStatus() const {
+        if (options_.config.stage6) return L"    Stage 6";
+        const auto& view = options_.config.view;
+        return std::wstring(L"    F1 World    F9 ") + (voxels_->Streaming() ? L"ON" : L"OFF") +
+               L"    [-/+] XZ " + std::to_wstring(view.radiusXZ) + L"/" +
+               std::to_wstring(view.MaxRadiusXZ) + L"  Y " + std::to_wstring(view.radiusY);
     }
 
     bool SampleApp::CanRender() const {
@@ -82,8 +188,9 @@ namespace Common {
         if (elapsed < 1.0f) return;
         const auto fps = static_cast<float>(frameCount) / elapsed;
         MainWindow->SetWindowTitle(mainWindowCaption + L"    " + AnsiToWString(voxels_->MesherName()) +
-                                   (options_.config.stage6 ? L"    Stage 6" : L"    F1 World") +
+                                   DistanceStatus() +
                                    L"    Seed " + std::to_wstring(options_.config.world.seed) +
+                                   SaveStatus() +
                                    (voxels_->HasBiomeMaps() ? std::wstring(L"    [M] ") + TerrainViewName(debug_.view) : L"") +
                                    (debug_.view >= DebugView::Height ? voxels_->SurfaceStatus(scene_) : L"") +
                                    L"    [B] " + Voxels::Definition(voxels_->SelectedBlock()).name +
@@ -128,6 +235,8 @@ namespace Common {
             return;
         }
         auto snapshot = scene_.BuildRenderScene();
+        Save();
+        if (!benchmark_) voxels_->PrepareWeather(snapshot,timer.DeltaTime());
         if (benchmark_) benchmark_->SetCamera(*snapshot.camera);
         if (profiler_) profiler_->BeforeAcquire();
         auto &frame = frames_.Acquire(*graphics_);
@@ -193,6 +302,12 @@ namespace Common {
             }
         }
         switch (msg) {
+            case WM_CLOSE:
+                if (ready_ && save_) {
+                    if (!FlushSave(hwnd,true)) return 0;
+                    save_.reset();
+                }
+                break;
             case WM_INPUT: {
                 UINT dataSize = 0;
                 GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam), RID_INPUT, nullptr, &dataSize,
@@ -239,7 +354,7 @@ namespace Common {
                         y,
                         MainWindow->GetClientWidth(),
                         MainWindow->GetClientHeight(),
-                        place
+                        place, (wParam & MK_CONTROL) != 0
                     );
                 }
 
@@ -306,12 +421,13 @@ namespace Common {
                     keyboard = KeyboardDevice{};
                     mouse = Mousepad{};
                     if (key == 'B') {
-                        voxels_->SelectBlock(ChooseBlock(hwnd, voxels_->SelectedBlock()));
+                        voxels_->SelectBlock(ChooseBlock(hwnd, voxels_->SelectedBlock(), assets_->BlockIcons()));
                     } else if (key == VK_F1) {
-                        if (EditWorldConfig(hwnd, options_.config)) voxels_->OpenWorld(options_.config);
-                    } else if (MessageBoxW(hwnd, L"Reset all edits in this world, including unloaded chunks?",
+                        ChangeWorld(hwnd);
+                    } else if (MessageBoxW(hwnd, L"Reset all saved and unsaved edits in this world, including unloaded chunks?",
                                            L"MGPU-Voxels", MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES) {
                         voxels_->ResetEdits();
+                        Save(true);
                     }
                     timer.Start();
                     pickCamera_.reset();
@@ -337,11 +453,22 @@ namespace Common {
                             break;
                         case 'G': voxels_->ToggleGpuMeshing(); break;
                         case VK_F4: voxels_->ToggleMeshingMode(); break;
-                        case VK_F5: voxels_->Fill(ChunkPattern::Full); break;
-                        case VK_F6: voxels_->Fill(ChunkPattern::Random); break;
-                        case VK_F7: voxels_->Fill(ChunkPattern::Checkerboard); break;
+                        case VK_F5: Save(true); voxels_->Fill(ChunkPattern::Full); break;
+                        case VK_F6: Save(true); voxels_->Fill(ChunkPattern::Random); break;
+                        case VK_F7: Save(true); voxels_->Fill(ChunkPattern::Checkerboard); break;
                         case VK_F8: voxels_->Fill(ChunkPattern::Terrain); break;
-                        case VK_F9: voxels_->ToggleStreaming(); break;
+                        case VK_F9: voxels_->SetStreaming(!voxels_->Streaming()); break;
+                        case VK_OEM_PLUS:
+                        case VK_ADD: ChangeDistance(1); break;
+                        case VK_OEM_MINUS:
+                        case VK_SUBTRACT: ChangeDistance(-1); break;
+                        case VK_F12:
+                            if (save_ && !save_->Error().empty()) {
+                                timer.Stop();
+                                FlushSave(hwnd,false);
+                                timer.Start();
+                            } else Save(true);
+                            break;
                         default: break;
                     }
                 }

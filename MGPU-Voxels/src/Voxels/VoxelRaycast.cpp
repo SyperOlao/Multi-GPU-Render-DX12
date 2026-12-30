@@ -12,7 +12,8 @@ namespace Voxels {
     static std::optional<VoxelHit> TraceGrid(
         const Cell begin, const Cell end, Sample solid,
         const DirectX::SimpleMath::Vector3 &origin,
-        const DirectX::SimpleMath::Vector3 &direction, Cell renderOrigin = {}) {
+        const DirectX::SimpleMath::Vector3 &direction, Cell renderOrigin = {},
+        float* fraction = nullptr) {
         const int lo[3] = {begin.x, begin.y, begin.z};
         const int hi[3] = {end.x, end.y, end.z};
         constexpr double inf = std::numeric_limits<double>::infinity();
@@ -23,7 +24,7 @@ namespace Voxels {
         if (d[0] == 0 && d[1] == 0 && d[2] == 0) {
             return std::nullopt;
         }
-        double enter = 0.0, leave = inf;
+        double enter = 0.0, leave = fraction ? std::nextafter(1.0,inf) : inf;
         for (int a = 0; a < 3; ++a) {
             if (d[a] == 0) {
                 if (o[a] < lo[a] || o[a] >= hi[a])
@@ -60,12 +61,15 @@ namespace Voxels {
             const Cell current{cell[0], cell[1], cell[2]};
             const std::optional<bool> occupied = solid(current);
             if (!occupied) return std::nullopt;
-            if (*occupied)
+            if (*occupied) {
+                if (fraction) *fraction = static_cast<float>(enter);
                 return VoxelHit{current, previous};
+            }
 
             const double t = std::min({next[0], next[1], next[2]});
             if (t >= leave)
                 return std::nullopt;
+            enter = t;
 
             int crossed = 0;
             const double tolerance = 1e-12 * std::max(1.0, std::abs(t));
@@ -85,10 +89,28 @@ namespace Voxels {
         }
     }
 
+    std::optional<MotionHit> TraceMotion(const VoxelWorld& world, Cell renderOrigin,
+        const DirectX::SimpleMath::Vector3& start, const DirectX::SimpleMath::Vector3& delta) {
+        MotionHit result{};
+        const auto hit = TraceGrid(world.MinCell(),world.EndCell(),[&](Cell p) -> std::optional<bool> {
+            const auto [c, local] = Locate(p);
+            const auto& chunk = world.Chunks().at(c);
+            if (chunk.loading) {
+                result.type = BlockType::Air; // Stop without spawning a splash.
+                return true;
+            }
+            result.type = chunk.blocks.GetBlock(local.x,local.y,local.z);
+            return result.type != BlockType::Air;
+        },start,delta,renderOrigin,&result.fraction);
+        if (!hit) return {};
+        result.cell = hit->block;
+        return result;
+    }
+
     std::optional<VoxelHit> Raycast(const VoxelWorld &world,
                                     const DirectX::SimpleMath::Vector3 &origin,
                                     const DirectX::SimpleMath::Vector3 &direction,
-                                    Cell renderOrigin, const WorldSettings* limits) {
+                                    Cell renderOrigin, const WorldSettings* limits, WaterPick water) {
         auto lo = world.MinCell(), hi = world.EndCell();
         if (limits) {
             lo.y = std::max(lo.y, limits->minY);
@@ -99,7 +121,8 @@ namespace Voxels {
             const auto [c, local] = Locate(p);
             const auto& state = world.Chunks().at(c);
             if (state.loading) return {}; // Never pick through a layer of unknown blocks.
-            return Definition(state.blocks.GetBlock(local.x,local.y,local.z)).pickable;
+            const auto type = state.blocks.GetBlock(local.x,local.y,local.z);
+            return Definition(type).pickable && !(water == WaterPick::Through && type == BlockType::Water);
         }, origin, direction, renderOrigin);
     }
 

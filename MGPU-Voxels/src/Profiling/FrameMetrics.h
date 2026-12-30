@@ -97,6 +97,9 @@ namespace Profiling {
     };
 
     struct FrameMetrics {
+        unsigned particles = 0;
+        double weatherMs = 0;
+        std::uint64_t weatherBytes = 0;
         bool gpuMeshing = false, greedy = false, streaming = false;
         unsigned resident = 0, dirtyBefore = 0, dirtyAfter = 0, scheduled = 0, stale = 0;
         WorkerSample workers;

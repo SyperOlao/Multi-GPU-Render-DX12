@@ -4,6 +4,8 @@
 #include "DirectXBuffers.h"
 #include "Scene/RenderScene.h"
 #include "Rendering/GpuMesher.h"
+#include "Rendering/WaterSurface.h"
+#include "Voxels/Weather.h"
 #include "Voxels/SurfaceTile.h"
 #include "GModel.h"
 #include <vector>
@@ -25,6 +27,7 @@ namespace Common {
         bool writesNormals;
         bool inView;
         std::shared_ptr<const Voxels::IndirectMesh> indirect;
+        UINT first = 0, count = 0;
     };
 
     struct FrameResource
@@ -42,6 +45,9 @@ namespace Common {
         bool showColumns = false;
         std::shared_ptr<StructuredUploadBuffer<MaterialConstants>> materialBuffer;
         std::vector<DrawItem> draws;
+        std::shared_ptr<StructuredUploadBuffer<Voxels::WaterQuad>> water;
+        std::shared_ptr<StructuredUploadBuffer<Voxels::EffectData>> effects;
+        UINT waterCount = 0;
         UINT64 fenceValue = 0;
         bool hasShadowLight = false;
         unsigned mainChunks = 0;

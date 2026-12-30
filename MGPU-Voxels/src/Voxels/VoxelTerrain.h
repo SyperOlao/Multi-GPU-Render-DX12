@@ -16,7 +16,7 @@ namespace Voxels {
     public:
         static constexpr std::uint32_t DefaultSeed = WorldSettings{}.seed;
 
-        // Height is the first air cell above the surface.
+        // Height is one above the ground, before plants and player edits.
         [[nodiscard]] static int Height(int x, int z, const WorldSettings& settings);
         [[nodiscard]] static SurfaceColumn Column(int x, int z, const WorldSettings& settings);
         [[nodiscard]] static SurfaceTile Columns(ChunkCoord c, const WorldSettings& settings);

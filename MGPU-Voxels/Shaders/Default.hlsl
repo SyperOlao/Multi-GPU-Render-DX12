@@ -1,7 +1,7 @@
 #include "Common.hlsl"
 
 #ifdef VOXEL
-Texture2DArray blockTextures : register(t0, space2);
+#include "VoxelLeaves.hlsli"
 cbuffer TerrainColumns : register(b2, space2)
 {
     uint4 columnMap[64];
@@ -100,6 +100,28 @@ VertexOut VS(VertexIn vin)
     return vout;
 }
 
+#ifdef GRASS_SIDE_TILE
+float4 SampleTerrain(VertexOut pin)
+{
+    bool capped = pin.Layer == GRASS_SIDE_TILE || pin.Layer == SNOW_SIDE_TILE;
+    float2 uv = pin.TexC;
+    // Break up rows of identical stones and tufts. The phase repeats every
+    // 16 blocks so rebasing the world by whole chunks keeps the pattern fixed.
+    float3 phase = pin.PosW * (6.2831853 / 16.0);
+    float2 shift = 0.14 * sin(float2(dot(phase, float3(2, 3,-1)),
+                                    dot(phase, float3(3,-1, 2))));
+    if (pin.Layer != RINGS_TILE && pin.Layer != BARK_TILE)
+        uv += capped ? float2(shift.x, 0) : shift;
+
+    // Wrap each block separately on a merged side. Clamping prevents the
+    // grass or snow at the top from bleeding into the soil at the bottom.
+    float2 dx = ddx(uv), dy = ddy(uv);
+    if (capped)
+        return blockTextures.SampleGrad(gsamAnisotropicClamp, float3(frac(uv), pin.Layer), dx, dy);
+    return blockTextures.SampleGrad(gsamAnisotropicWrap, float3(uv, pin.Layer), dx, dy);
+}
+#endif
+
 float4 PS(VertexOut pin) : SV_Target
 {
     MaterialData matData = materialData[objectBuffer.materialIndex];
@@ -108,6 +130,14 @@ float4 PS(VertexOut pin) : SV_Target
     float roughness = matData.Roughness;
     pin.NormalW = normalize(pin.NormalW);
 #ifdef VOXEL
+#ifdef GRASS_SIDE_TILE
+    float4 tile = SampleTerrain(pin);
+#else
+    float4 tile = blockTextures.Sample(gsamAnisotropicWrap, float3(pin.TexC, pin.Layer));
+#endif
+#ifdef LEAF_TILE
+    ClipLeaf(tile.a);
+#endif
     if (worldBuffer.debugMap >= 3.0f) {
         // Pick the owning voxel on a side face, including a merged multi-cell quad.
         float2 local = pin.PosW.xz - objectBuffer.World[3].xz - pin.NormalW.xz * 0.01f;
@@ -119,7 +149,7 @@ float4 PS(VertexOut pin) : SV_Target
             return float4(TerrainColor((uint)worldBuffer.debugMap, column) * shade, 1.0f);
         }
     }
-    diffuseAlbedo *= blockTextures.Sample(gsamAnisotropicWrap, float3(pin.TexC, pin.Layer));
+    diffuseAlbedo.rgb *= tile.rgb;
     float3 bumpedNormalW = pin.NormalW;
     float shininess = 0.1f;
 #else

@@ -6,6 +6,7 @@
 #include "RenderScene.h"
 #include "GameObject.h"
 #include "Camera.h"
+#include <map>
 #include <memory>
 #ifndef MGPU_VOXELS_SCENE_H
 #define MGPU_VOXELS_SCENE_H
@@ -36,11 +37,11 @@ namespace Common {
 
     private:
         struct Entry {
-            EntityId id;
             std::unique_ptr<GameObject> object;
             std::optional<RenderableDesc> renderable;
         };
-        std::vector<Entry> objects_;
+        // Monotonic IDs preserve draw order without shifting every later chunk on eviction.
+        std::map<EntityId, Entry> objects_;
         EntityId nextId_ = 1;
         EntityId activeCamera_ = 0;
         EntityId shadowCaster_ = 0;

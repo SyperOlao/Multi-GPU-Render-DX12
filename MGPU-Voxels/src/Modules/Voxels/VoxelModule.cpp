@@ -12,6 +12,7 @@
 #include <chrono>
 #include <stdexcept>
 #include "Voxels/VoxelTerrain.h"
+#include "Voxels/TerrainFeatures.h"
 
 #include "Voxels/VoxelRaycast.h"
 
@@ -21,6 +22,7 @@ namespace Common {
 
     VoxelModule::VoxelModule(const MeshingMode mode, int radius, const Voxels::WorldConfig& config)
         : radius_(radius), terrain_(config), world_({-radius, 0, -radius}, {radius-1, 0, radius-1}), mode_(mode) {
+        weather_.Configure(config.weather);
     }
 
     void VoxelModule::BeginMetrics(Profiling::FrameMetrics* metrics) {
@@ -85,6 +87,7 @@ namespace Common {
         }
         staged_.clear();
         publishing_ = false;
+        if (pattern_ == ChunkPattern::Terrain) weather_.Publish(world_,terrain_);
         shownLo_ = world_.MinCell();
         shownHi_ = world_.EndCell();
         if (pattern_ == ChunkPattern::Terrain) {
@@ -104,11 +107,61 @@ namespace Common {
     }
 
     void VoxelModule::OpenWorld(const Voxels::WorldConfig& config) {
+        config.Validate();
+        const auto& old = terrain_.Config();
+        const bool same = config.SaveKey()==old.SaveKey() && pattern_ == ChunkPattern::Terrain;
+        weather_.Configure(config.weather);
+        if (same) {
+            // Follow resizes the window incrementally, retaining edits and overlapping chunks.
+            if (!old.view.SameRadii(config.view)) syncNeeded_ = true;
+            terrain_.UpdateView(config);
+            if (!publishing_ && !syncNeeded_) weather_.Publish(world_,terrain_);
+            return;
+        }
+        if (!same) weather_.Reset();
         const auto start = Clock::now();
         terrain_.Open(world_, config);
         pattern_ = ChunkPattern::Terrain;
         syncNeeded_ = true;
         timings_.generationMs += Milliseconds(Clock::now()-start).count();
+    }
+
+    Voxels::SavedCamera VoxelModule::Viewpoint(const Scene& scene,const Voxels::WorldSave& save) const {
+        // F5-F7 use a separate camera offset and must not move the saved player.
+        if (pattern_!=ChunkPattern::Terrain && save.Camera()) return *save.Camera();
+        const auto tr=scene.ActiveCamera()->gameObject->GetTransform();
+        return {origin_,tr->GetWorldPosition(),tr->GetEulerAngels(),streaming_};
+    }
+
+    void VoxelModule::Restore(Scene& scene,const Voxels::WorldConfig& config,Voxels::WorldSave& save) {
+        terrain_.RestoreEdits(config,save.TakeEdits());
+        OpenWorld(config);
+        if (const auto& saved=save.Camera()) {
+            origin_=saved->origin;
+            streaming_=saved->streaming;
+            cameraOffsetY_=config.world.seaLevel-Voxels::WorldSettings{}.seaLevel;
+            const auto camera=scene.ActiveCamera();
+            const auto tr=camera->gameObject->GetTransform();
+            tr->SetPosition(saved->position);
+            tr->SetEulerRotate(saved->angles);
+            for (const auto& [c,item] : renderData_)
+                scene.FindObject(item.entity)->GetTransform()->SetPosition(RelativePosition(Voxels::FirstCell(c),origin_));
+            std::shared_ptr<Component> view=camera;
+            view->Update();
+            syncNeeded_=true;
+        } else UpdateOrigin(scene);
+    }
+
+    void VoxelModule::PrepareWeather(RenderScene& scene,double dt) {
+        if (pattern_ != ChunkPattern::Terrain || terrain_.Config().stage6 || !scene.camera) return;
+        const auto start = Clock::now();
+        weather_.Update(dt,scene.camera->position,origin_);
+        scene.weather = &weather_.Sprites();
+        if (metrics_) {
+            metrics_->weatherMs = Milliseconds(Clock::now()-start).count();
+            metrics_->particles = weather_.ParticleCount();
+            metrics_->weatherBytes = weather_.PoolBytes();
+        }
     }
 
     void VoxelModule::ResetEdits() {
@@ -124,9 +177,10 @@ namespace Common {
     }
 
 
-    void VoxelModule::ToggleStreaming() {
+    void VoxelModule::SetStreaming(bool enabled) {
+        if (streaming_ == enabled) return;
         if (pattern_ != ChunkPattern::Terrain) Fill(ChunkPattern::Terrain);
-        streaming_ = !streaming_;
+        streaming_ = enabled;
         syncNeeded_ = true;
     }
 
@@ -179,10 +233,13 @@ namespace Common {
             const int y = Voxels::ChunkIndex(w.seaLevel);
             int low = y, high = y;
             if (HasBiomeMaps()) {
-                // The four fixed X/Z tiles also need the summits. V2 lowlands
-                // descend by at most a quarter of the amplitude.
-                low = std::max(y-4,Voxels::ChunkIndex(w.seaLevel-(w.amplitude+3)/4));
-                high = std::min(y+4,Voxels::ChunkIndex(w.seaLevel+w.amplitude));
+                // Include one underground layer below the lowlands for cave mouths.
+                const int underground = w.HasCaves() ? 1 : 0;
+                low = std::max({y-4,Voxels::ChunkIndex(w.minY),
+                                Voxels::ChunkIndex(w.seaLevel-(w.amplitude+3)/4)-underground});
+                const int canopy = w.HasFeatures() ? Voxels::TerrainFeatures::MaxPlantHeight : 0;
+                high = std::min({y+4,Voxels::ChunkIndex(w.maxY),
+                                 Voxels::ChunkIndex(w.seaLevel+w.amplitude+canopy)});
             }
             terrain_.Move(world_, {-radius_, low, -radius_}, {radius_-1, high, radius_-1});
         }
@@ -271,7 +328,7 @@ namespace Common {
         if (!camera || !HasBiomeMaps()) return {};
         const auto p = CameraCell(camera->gameObject->GetTransform()->GetWorldPosition(),origin_);
         const auto [c,local] = Voxels::Locate(p);
-        auto text = L"    X " + std::to_wstring(p.x) + L" Z " + std::to_wstring(p.z);
+        auto text = L"    X " + std::to_wstring(p.x) + L" Y " + std::to_wstring(p.y) + L" Z " + std::to_wstring(p.z);
         if (const auto tile = terrain_.Columns(c)) {
             constexpr const wchar_t* names[] = {L"Plains",L"Forest",L"Desert",L"Snowy mountains"};
             const auto& column = tile->At(local.x,local.z);
@@ -287,6 +344,7 @@ namespace Common {
         if ((pattern == ChunkPattern::Terrain) != (pattern_ == ChunkPattern::Terrain))
             world_.BeginWorld();
         pattern_ = pattern;
+        if (pattern != ChunkPattern::Terrain) weather_.Reset();
         if (pattern == ChunkPattern::Terrain) {
             terrain_.Reload(world_);
             if (streaming_ || HasBiomeMaps() ||
@@ -359,7 +417,7 @@ namespace Common {
 
     void VoxelModule::EditAt(const Scene &scene, const CameraView &view, const int x, const int y, const int width,
                              const int height,
-                             const bool place) {
+                             const bool place, const bool throughWater) {
         if (x < 0 || y < 0 || x >= width || y >= height)
             return;
         const auto unproject = [&](const float depth) {
@@ -371,7 +429,8 @@ namespace Common {
         const auto origin = unproject(0.0f);
         const auto direction = unproject(0.5f) - origin;
         const auto limits = pattern_ == ChunkPattern::Terrain ? &terrain_.Config().world : nullptr;
-        const auto hit = Voxels::Raycast(world_, origin, direction, origin_, limits);
+        const auto water = throughWater ? Voxels::WaterPick::Through : Voxels::WaterPick::Surface;
+        const auto hit = Voxels::Raycast(world_, origin, direction, origin_, limits, water);
         if (!hit || (place && !hit->placement))
             return;
 

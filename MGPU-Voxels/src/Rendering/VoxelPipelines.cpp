@@ -3,6 +3,7 @@
 //
 
 #include "VoxelPipelines.h"
+#include "Voxels/BlockRegistry.h"
 #include "GDevice.h"
 #include "SSAO.h"
 #include "ShaderBuffersData.h"
@@ -27,11 +28,16 @@ namespace Common {
         return *psos.at(mode);
     }
 
-    GraphicPSO &VoxelPipelines::VoxelSurface(bool grid) const {
-        return grid ? *voxelGridPSO : *voxelPSO;
+    GraphicPSO &VoxelPipelines::VoxelSurface(RenderMode mode, bool grid) const {
+        if (mode == RenderMode::Transparent) return grid ? *waterGridPSO : *waterPSO;
+        if (mode == RenderMode::Opaque) return grid ? *voxelGridPSO : *voxelPSO;
+        if (mode == RenderMode::OpaqueAlphaDrop && grid) return *leafGridPSO;
+        const auto leaf = leafPSOs.find(mode);
+        return leaf != leafPSOs.end() ? *leaf->second : Get(mode);
     }
 
     GraphicPSO &VoxelPipelines::Indirect(RenderMode mode, bool grid) const {
+        if (mode == RenderMode::OpaqueAlphaDrop && grid) return *indirectLeafGridPSO;
         return grid ? *indirectGridPSO : *indirectPSOs.at(mode);
     }
 
@@ -85,7 +91,16 @@ namespace Common {
                 std::move(std::make_unique<GShader>(L"Shaders\\Quad.hlsl", VertexShader, nullptr, "VS", "vs_5_1"));
         shaders[ShaderId::QuadPS] =
                 std::move(std::make_unique<GShader>(L"Shaders\\Quad.hlsl", PixelShader, nullptr, "PS", "ps_5_1"));
-        constexpr D3D_SHADER_MACRO voxelDefines[] = {"VOXEL", "1", "FOG", "1", nullptr, nullptr};
+        const auto tileId = [](Voxels::Tile id) { return std::to_string(static_cast<unsigned>(id)); };
+        const auto grassSide = tileId(Voxels::Tile::GrassSide);
+        const auto snowSide = tileId(Voxels::Tile::SnowSide);
+        const auto rings = tileId(Voxels::Tile::Rings);
+        const auto bark = tileId(Voxels::Tile::Bark);
+        const D3D_SHADER_MACRO voxelDefines[] = {
+            {"VOXEL", "1"}, {"FOG", "1"}, {"GRASS_SIDE_TILE", grassSide.c_str()},
+            {"SNOW_SIDE_TILE", snowSide.c_str()}, {"RINGS_TILE", rings.c_str()},
+            {"BARK_TILE", bark.c_str()}, {nullptr, nullptr}
+        };
         shaders[ShaderId::VoxelVS] =
                 std::make_unique<GShader>(L"Shaders\\Default.hlsl", VertexShader, voxelDefines, "VS", "vs_5_1");
         shaders[ShaderId::VoxelPS] =
@@ -106,6 +121,21 @@ namespace Common {
         indirectVS(ShaderId::IndirectGridVS, gridVS);
         indirectVS(ShaderId::IndirectShadowVS, shadowVS);
         indirectVS(ShaderId::IndirectNormalsVS, normalsVS);
+        const auto layer = tileId(Voxels::Tile::Leaves);
+        const D3D_SHADER_MACRO leaf[] = {{"VOXEL","1"}, {"FOG","1"}, {"LEAF_TILE",layer.c_str()}, {nullptr,nullptr}};
+        const auto leafPS = [&](ShaderId id, const wchar_t* path, const char* entry = "PS") {
+            shaders[id] = std::make_unique<GShader>(path,PixelShader,leaf,entry,"ps_5_1");
+        };
+        leafPS(ShaderId::LeafPS,L"Shaders\\Default.hlsl");
+        leafPS(ShaderId::LeafGridPS,L"Shaders\\Default.hlsl","GridPS");
+        leafPS(ShaderId::LeafShadowPS,L"Shaders\\Shadows.hlsl");
+        leafPS(ShaderId::LeafNormalsPS,L"Shaders\\DrawNormals.hlsl");
+        const auto water = L"Shaders\\VoxelWater.hlsl";
+        const auto waterTile = tileId(Voxels::Tile::Water);
+        const D3D_SHADER_MACRO waterMacros[] = {{"WATER_TILE",waterTile.c_str()}, {nullptr,nullptr}};
+        shaders[ShaderId::WaterVS] = std::make_unique<GShader>(water,VertexShader,waterMacros,"VS","vs_5_1");
+        shaders[ShaderId::WaterPS] = std::make_unique<GShader>(water,PixelShader,waterMacros,"PS","ps_5_1");
+        shaders[ShaderId::WaterGridPS] = std::make_unique<GShader>(water,PixelShader,waterMacros,"GridPS","ps_5_1");
         for (auto &&pair: shaders) {
             pair.second->LoadAndCompile();
         }
@@ -169,6 +199,7 @@ namespace Common {
         rootSignature->AddDescriptorParameter(&texParam[4], 1, D3D12_SHADER_VISIBILITY_PIXEL);
         rootSignature->AddShaderResourceView(0, 3, D3D12_SHADER_VISIBILITY_VERTEX); // Packed quads
         rootSignature->AddConstantBufferParameter(2, 2, D3D12_SHADER_VISIBILITY_PIXEL); // Terrain maps
+        rootSignature->AddShaderResourceView(1, 3, D3D12_SHADER_VISIBILITY_VERTEX); // Weather
 
         rootSignature->Initialize(device_);
     }
@@ -322,6 +353,25 @@ namespace Common {
         indirectPSOs[RenderMode::ShadowMapOpaque] = indirect(*shadowMapPSO, ShaderId::IndirectShadowVS);
         indirectPSOs[RenderMode::DrawNormalsOpaque] = indirect(*drawNormalsPso, ShaderId::IndirectNormalsVS);
 
+        const auto leaves = [&](const GraphicPSO& source, ShaderId ps) {
+            auto desc = source.GetPsoDescription();
+            desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+            desc.PS = shaders.at(ps)->GetShaderResource();
+            auto pso = std::make_unique<GraphicPSO>();
+            pso->SetPsoDesc(desc);
+            pso->Initialize(device_);
+            return pso;
+        };
+        const auto leafPass = [&](RenderMode mode, const GraphicPSO& source, ShaderId ps, ShaderId vs) {
+            leafPSOs[mode] = leaves(source,ps);
+            indirectPSOs[mode] = indirect(*leafPSOs.at(mode),vs);
+        };
+        leafPass(RenderMode::OpaqueAlphaDrop,*voxelPSO,ShaderId::LeafPS,ShaderId::IndirectVS);
+        leafPass(RenderMode::ShadowMapOpaqueDrop,*shadowMapPSO,ShaderId::LeafShadowPS,ShaderId::IndirectShadowVS);
+        leafPass(RenderMode::DrawNormalsOpaqueDrop,*drawNormalsPso,ShaderId::LeafNormalsPS,ShaderId::IndirectNormalsVS);
+        leafGridPSO = leaves(*voxelGridPSO,ShaderId::LeafGridPS);
+        indirectLeafGridPSO = indirect(*leafGridPSO,ShaderId::IndirectGridVS);
+
         auto drawNormalsDropPso = std::make_unique<GraphicPSO>(RenderMode::DrawNormalsOpaqueDrop);
         drawNormalsDropPso->SetPsoDesc(drawNormalsPso->GetPsoDescription());
         drawNormalsDropPso->SetShader(shaders.at(ShaderId::DrawNormalsAlphaDropPS).get());
@@ -376,6 +426,23 @@ namespace Common {
         transparencyBlendDesc.LogicOp = D3D12_LOGIC_OP_NOOP;
         transparencyBlendDesc.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
         transparentPSO->SetRenderTargetBlendState(0, transparencyBlendDesc);
+
+        auto water = voxelDesc;
+        water.InputLayout = {nullptr,0};
+        water.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        water.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        water.BlendState.RenderTarget[0] = transparencyBlendDesc;
+        water.BlendState.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+        water.VS = shaders.at(ShaderId::WaterVS)->GetShaderResource();
+        const auto waterPass = [&](ShaderId ps) {
+            water.PS = shaders.at(ps)->GetShaderResource();
+            auto pipeline = std::make_unique<GraphicPSO>();
+            pipeline->SetPsoDesc(water);
+            pipeline->Initialize(device_);
+            return pipeline;
+        };
+        waterPSO = waterPass(ShaderId::WaterPS);
+        waterGridPSO = waterPass(ShaderId::WaterGridPS);
 
         auto treeSprite = std::make_unique<GraphicPSO>(RenderMode::AlphaSprites);
         treeSprite->SetPsoDesc(basePsoDesc);

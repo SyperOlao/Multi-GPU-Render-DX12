@@ -1,11 +1,32 @@
-#include "WorldDialog.h"
+﻿#include "WorldDialog.h"
 #include "WorldDialogIds.h"
-#include "Assets/BlockTiles.h"
+#include <commctrl.h>
+#include <algorithm>
 #include <charconv>
 #include <stdexcept>
 #include <string>
 
 namespace {
+    struct WorldDialog {
+        Voxels::WorldConfig config;
+        bool streaming;
+    };
+
+    void ShowDistance(HWND hwnd, const Voxels::ViewSettings& view) {
+        const auto horizontal = L"По X и Z   " + std::to_wstring(view.radiusXZ) +
+                                L" из " + std::to_wstring(view.MaxRadiusXZ) + L"    [− / +]";
+        const auto vertical = L"По Y   " + std::to_wstring(view.radiusY) +
+                              L" из " + std::to_wstring(view.MaxRadiusY);
+        const auto side = std::to_wstring(2*view.radiusXZ + 1);
+        const int count = view.WindowSize(view.radiusXZ, view.radiusY);
+        const auto size = side + L" × " + side + L" × " + std::to_wstring(2*view.radiusY + 1) +
+                          L"    ·    до " + std::to_wstring(count) +
+                          (count % 10 == 1 && count % 100 != 11 ? L" чанка" : L" чанков");
+        SetDlgItemTextW(hwnd, IDC_RADIUS_XZ_TEXT, horizontal.c_str());
+        SetDlgItemTextW(hwnd, IDC_RADIUS_Y_TEXT, vertical.c_str());
+        SetDlgItemTextW(hwnd, IDC_WINDOW_SIZE, size.c_str());
+    }
+
     std::string Field(HWND dialog, int id) {
         char text[32]{};
         if (GetWindowTextLengthW(GetDlgItem(dialog, id)) >= static_cast<int>(sizeof(text)))
@@ -24,27 +45,73 @@ namespace {
         return value;
     }
 
+    void EnableCaveFields(HWND hwnd) {
+        const auto version = SendDlgItemMessageW(hwnd, IDC_GENERATOR, CB_GETCURSEL, 0, 0) + 1;
+        for (int id : {IDC_CAVE_DEPTH, IDC_TUNNEL_WIDTH, IDC_ENTRANCE_PERCENT})
+            EnableWindow(GetDlgItem(hwnd, id), version >= Voxels::WorldSettings::CaveVersion);
+    }
+
     INT_PTR CALLBACK WorldProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (msg == WM_INITDIALOG) {
             SetWindowLongPtrW(hwnd, DWLP_USER, lParam);
-            const auto& config = *reinterpret_cast<const Voxels::WorldConfig*>(lParam);
+            const auto& dialog = *reinterpret_cast<const WorldDialog*>(lParam);
+            const auto& config = dialog.config;
             const auto& w = config.world;
+            SetDlgItemInt(hwnd, IDC_SLOT, config.slot, FALSE);
             SendDlgItemMessageW(hwnd, IDC_GENERATOR, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"1 · Базовый"));
             SendDlgItemMessageW(hwnd, IDC_GENERATOR, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"2 · Биомы"));
+            SendDlgItemMessageW(hwnd, IDC_GENERATOR, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"3 · Пещеры"));
+            SendDlgItemMessageW(hwnd, IDC_GENERATOR, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"4 · Лес и руда"));
+            SendDlgItemMessageW(hwnd, IDC_GENERATOR, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"5 · Водоёмы"));
             SendDlgItemMessageW(hwnd, IDC_GENERATOR, CB_SETCURSEL, w.generatorVersion-1, 0);
+            SetDlgItemInt(hwnd, IDC_CAVE_DEPTH, w.caveDepth, FALSE);
+            SetDlgItemInt(hwnd, IDC_TUNNEL_WIDTH, w.tunnelWidth, FALSE);
+            SetDlgItemInt(hwnd, IDC_ENTRANCE_PERCENT, w.entrancePercent, FALSE);
+            EnableCaveFields(hwnd);
             SetDlgItemInt(hwnd, IDC_SEED, w.seed, FALSE);
             SetDlgItemInt(hwnd, IDC_MIN_Y, w.minY, TRUE);
             SetDlgItemInt(hwnd, IDC_MAX_Y, w.maxY, TRUE);
             SetDlgItemInt(hwnd, IDC_SEA_LEVEL, w.seaLevel, TRUE);
             SetDlgItemInt(hwnd, IDC_NOISE_STEP, w.noiseStep, TRUE);
             SetDlgItemInt(hwnd, IDC_AMPLITUDE, w.amplitude, TRUE);
-            SetDlgItemInt(hwnd, IDC_RADIUS_XZ, config.view.radiusXZ, TRUE);
-            SetDlgItemInt(hwnd, IDC_RADIUS_Y, config.view.radiusY, TRUE);
+            SendDlgItemMessageW(hwnd, IDC_RADIUS_XZ, TBM_SETRANGEMAX, TRUE, config.view.MaxRadiusXZ);
+            constexpr int tickStep = Voxels::ViewSettings::MaxRadiusXZ / 16;
+            SendDlgItemMessageW(hwnd, IDC_RADIUS_XZ, TBM_SETTICFREQ, tickStep, 0);
+            SendDlgItemMessageW(hwnd, IDC_RADIUS_XZ, TBM_SETPAGESIZE, 0, tickStep);
+            SendDlgItemMessageW(hwnd, IDC_RADIUS_XZ, TBM_SETPOS, TRUE, config.view.radiusXZ);
+            SendDlgItemMessageW(hwnd, IDC_RADIUS_Y, TBM_SETRANGEMAX, TRUE, config.view.MaxRadiusY);
+            SendDlgItemMessageW(hwnd, IDC_RADIUS_Y, TBM_SETPOS, TRUE, config.view.radiusY);
+            ShowDistance(hwnd, config.view);
+            CheckDlgButton(hwnd, IDC_STREAMING, dialog.streaming ? BST_CHECKED : BST_UNCHECKED);
+            for (const auto label : {L"Ясно", L"Дождь", L"Снег", L"Авто"})
+                SendDlgItemMessageW(hwnd, IDC_WEATHER, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
+            const auto& weather = config.weather;
+            SendDlgItemMessageW(hwnd, IDC_WEATHER, CB_SETCURSEL, static_cast<WPARAM>(weather.mode), 0);
+            SetDlgItemInt(hwnd, IDC_INTENSITY, weather.intensity, FALSE);
+            SetDlgItemInt(hwnd, IDC_WIND_SPEED, weather.windSpeed, FALSE);
+            SetDlgItemInt(hwnd, IDC_WIND_ANGLE, weather.windAngle, FALSE);
+            CheckDlgButton(hwnd, IDC_WATERFALLS, weather.waterfalls ? BST_CHECKED : BST_UNCHECKED);
+            return TRUE;
+        }
+        auto* dialog = reinterpret_cast<WorldDialog*>(GetWindowLongPtrW(hwnd, DWLP_USER));
+        if (!dialog) return FALSE;
+        if (msg == WM_HSCROLL && lParam) {
+            auto& view = dialog->config.view;
+            const auto before = view;
+            view.radiusY = static_cast<int>(SendDlgItemMessageW(hwnd, IDC_RADIUS_Y, TBM_GETPOS, 0, 0));
+            view.radiusXZ = static_cast<int>(SendDlgItemMessageW(hwnd, IDC_RADIUS_XZ, TBM_GETPOS, 0, 0));
+            if (!view.SameRadii(before)) {
+                CheckDlgButton(hwnd, IDC_STREAMING, BST_CHECKED);
+                ShowDistance(hwnd, view);
+            }
             return TRUE;
         }
         if (msg != WM_COMMAND) return FALSE;
         try {
             switch (LOWORD(wParam)) {
+            case IDC_GENERATOR:
+                if (HIWORD(wParam) == CBN_SELCHANGE) EnableCaveFields(hwnd);
+                return TRUE;
             case IDC_RANDOM_SEED:
                 SetDlgItemInt(hwnd, IDC_SEED, Voxels::RandomSeed(), FALSE);
                 SetDlgItemTextW(hwnd, IDC_STATUS, L"");
@@ -56,8 +123,8 @@ namespace {
                 SendDlgItemMessageW(hwnd, IDC_SEED, WM_COPY, 0, 0);
                 return TRUE;
             case IDOK: {
-                auto& current = *reinterpret_cast<Voxels::WorldConfig*>(GetWindowLongPtrW(hwnd, DWLP_USER));
-                auto next = current;
+                auto next = dialog->config;
+                next.slot = Number(hwnd, IDC_SLOT);
                 next.world.generatorVersion = static_cast<unsigned>(
                     SendDlgItemMessageW(hwnd, IDC_GENERATOR, CB_GETCURSEL, 0, 0) + 1);
                 next.world.seed = Voxels::ParseSeed(Field(hwnd, IDC_SEED));
@@ -66,10 +133,20 @@ namespace {
                 next.world.seaLevel = Number(hwnd, IDC_SEA_LEVEL);
                 next.world.noiseStep = Number(hwnd, IDC_NOISE_STEP);
                 next.world.amplitude = Number(hwnd, IDC_AMPLITUDE);
-                next.view.radiusXZ = Number(hwnd, IDC_RADIUS_XZ);
-                next.view.radiusY = Number(hwnd, IDC_RADIUS_Y);
+                if (next.world.HasCaves()) {
+                    next.world.caveDepth = Number(hwnd, IDC_CAVE_DEPTH);
+                    next.world.tunnelWidth = Number(hwnd, IDC_TUNNEL_WIDTH);
+                    next.world.entrancePercent = Number(hwnd, IDC_ENTRANCE_PERCENT);
+                }
+                next.weather.mode = static_cast<Voxels::Precipitation>(
+                    SendDlgItemMessageW(hwnd, IDC_WEATHER, CB_GETCURSEL, 0, 0));
+                next.weather.intensity = Number(hwnd, IDC_INTENSITY);
+                next.weather.windSpeed = Number(hwnd, IDC_WIND_SPEED);
+                next.weather.windAngle = Number(hwnd, IDC_WIND_ANGLE);
+                next.weather.waterfalls = IsDlgButtonChecked(hwnd, IDC_WATERFALLS) == BST_CHECKED;
                 next.Validate();
-                current = next;
+                dialog->config = next;
+                dialog->streaming = IsDlgButtonChecked(hwnd, IDC_STREAMING) == BST_CHECKED;
                 EndDialog(hwnd, IDOK);
                 return TRUE;
             }
@@ -85,18 +162,23 @@ namespace {
     }
 }
 
-bool Common::EditWorldConfig(HWND owner, Voxels::WorldConfig& config) {
+bool Common::EditWorldConfig(HWND owner, Voxels::WorldConfig& config, bool& streaming) {
+    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_BAR_CLASSES};
+    InitCommonControlsEx(&controls);
+    WorldDialog dialog{config, streaming};
     const auto result = DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_WORLD),
-                                        owner, WorldProc, reinterpret_cast<LPARAM>(&config));
+                                        owner, WorldProc, reinterpret_cast<LPARAM>(&dialog));
     if (result == -1) MessageBoxW(owner, L"Cannot open the world settings.", L"MGPU-Voxels", MB_ICONERROR);
-    return result == IDOK;
+    if (result != IDOK) return false;
+    config = dialog.config;
+    streaming = dialog.streaming;
+    return true;
 }
 
-Voxels::BlockType Common::ChooseBlock(HWND owner, Voxels::BlockType selected) {
+Voxels::BlockType Common::ChooseBlock(HWND owner, Voxels::BlockType selected, const Voxels::TileIcons& tiles) {
     using namespace Voxels;
     const auto menu = CreatePopupMenu();
     if (!menu) return selected;
-    static const auto tiles = BuildTiles(false);
     std::array<HBITMAP, PlaceableBlocks.size()> icons{};
     for (unsigned i = 0; i < PlaceableBlocks.size(); ++i) {
         const auto id = PlaceableBlocks[i];
@@ -107,8 +189,8 @@ Voxels::BlockType Common::ChooseBlock(HWND owner, Voxels::BlockType selected) {
         // DIB rows are top-down, in BGRA order. Keep the bitmaps until the menu closes.
         BITMAPINFO info{};
         info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        info.bmiHeader.biWidth = TileSide;
-        info.bmiHeader.biHeight = -static_cast<LONG>(TileSide);
+        info.bmiHeader.biWidth = IconSide;
+        info.bmiHeader.biHeight = -static_cast<LONG>(IconSide);
         info.bmiHeader.biPlanes = 1;
         info.bmiHeader.biBitCount = 32;
         void* pixels = nullptr;

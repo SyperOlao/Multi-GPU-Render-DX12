@@ -178,10 +178,16 @@ namespace {
                     Label(336, 663, buf, Text, true, 14);
                 }
             }
-            Box(16, 694, 320, 1, Edge);
-            Label(16, 705, "F11   Hide", Muted, false, 14);
-            if (csvFailed) Label(336, 705, "CSV write failed", Red, true, 14);
-            else Label(336, 705, recording ? "F10   Stop recording" : "F10   Record CSV", Text, true, 14);
+            if (!frames.empty()) {
+                const auto& m = frames.back().metrics;
+                std::snprintf(buf,sizeof(buf),"Weather   %u particles   %.2f ms   %.0f KiB pool",
+                              m.particles,m.weatherMs,m.weatherBytes/1024.);
+                Label(16,684,buf,Mint,false,13);
+            }
+            Box(16, 702, 320, 1, Edge);
+            Label(16, 709, "F11   Hide", Muted, false, 14);
+            if (csvFailed) Label(336, 709, "CSV write failed", Red, true, 14);
+            else Label(336, 709, recording ? "F10   Stop recording" : "F10   Record CSV", Text, true, 14);
         }
     };
 }

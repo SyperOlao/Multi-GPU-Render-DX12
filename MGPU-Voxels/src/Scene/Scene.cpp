@@ -5,7 +5,6 @@
 #include "Scene.h"
 #include "Light.h"
 #include "Transform.h"
-#include <algorithm>
 #include <stdexcept>
 
 namespace Common {
@@ -24,42 +23,27 @@ namespace Common {
         if (!object)
             throw std::invalid_argument("Null scene object");
         const auto id = nextId_++;
-        objects_.push_back({id, std::move(object), std::nullopt});
+        objects_.emplace_hint(objects_.end(), id, Entry{std::move(object), std::nullopt});
         return id;
     }
 
     GameObject *Scene::FindObject(const EntityId id) const {
-        for (const auto &entry: objects_) {
-            if (entry.id == id) {
-                return entry.object.get();
-            }
-        }
-        return nullptr;
+        const auto it = objects_.find(id);
+        return it == objects_.end() ? nullptr : it->second.object.get();
     }
 
     void Scene::RemoveObject(EntityId id) {
-        const auto it = std::find_if(objects_.begin(), objects_.end(),
-                                     [id](const Entry &entry) { return entry.id == id; });
-        if (it == objects_.end()) {
-            return;
-        }
+        if (!objects_.erase(id)) return;
         if (activeCamera_ == id) {
             activeCamera_ = 0;
         }
         if (shadowCaster_ == id) {
             shadowCaster_ = 0;
         }
-        objects_.erase(it);
     }
 
     void Scene::SetRenderable(EntityId id, RenderableDesc desc) {
-        for (auto &entry: objects_) {
-            if (entry.id == id) {
-                entry.renderable = desc;
-                return;
-            }
-        }
-        throw std::out_of_range("Unknown scene object");
+        objects_.at(id).renderable = std::move(desc);
     }
 
     void Scene::SetActiveCamera(const EntityId id) {
@@ -81,7 +65,7 @@ namespace Common {
     }
 
     void Scene::UpdateObjects() const {
-        for (auto &entry: objects_)
+        for (const auto& [id, entry] : objects_)
             entry.object->Update();
     }
 
@@ -95,9 +79,10 @@ namespace Common {
                 camera->GetFarZ()
             };
         }
-        for (auto &entry: objects_) {
+        result.items.reserve(objects_.size());
+        for (const auto& [id, entry] : objects_) {
             if (auto light = entry.object->GetComponent<Light>(); light && light->Type() == Directional) {
-                result.AddDirectionalLight(light->GetData(), entry.id == shadowCaster_);
+                result.AddDirectionalLight(light->GetData(), id == shadowCaster_);
             }
             if (!entry.renderable)
                 continue;
