@@ -244,8 +244,10 @@ namespace Common {
     }
 
     void VoxelAssets::QueueGpuMesh(MeshId id, const Voxels::ChunkNeighbors& chunk, bool merge,
-                                  std::function<bool()> current, Profiling::TimePoint dirtySince) {
-        Queue(id, {{}, MeshLayout::VoxelQuads, std::make_unique<Voxels::GpuMeshInput>(chunk), merge, dirtySince},
+                                  std::function<bool()> current, Profiling::TimePoint dirtySince,
+                                  std::shared_ptr<const Voxels::GpuBlocks> generated, Voxels::ChunkLod lod) {
+        Queue(id, {{}, MeshLayout::VoxelQuads,
+                   std::make_unique<Voxels::GpuMeshInput>(chunk,std::move(generated),lod), merge, dirtySince},
               std::move(current));
     }
 
@@ -266,16 +268,18 @@ namespace Common {
             Upload upload{id, slots_.at(id).revision};
             upload.version.layout = request.layout;
             if (request.gpu) {
-                upload.bytes = sizeof(*request.gpu);
+                upload.bytes = request.gpu->UploadBytes();
                 using Clock = std::chrono::steady_clock;
                 const auto start = stats ? Clock::now() : Clock::time_point{};
-                upload.build = gpuMesher_.Record(cmd->GetGraphicsCommandList().Get(), *request.gpu, request.merge);
+                // GCommandQueue returns 1 as a fallback if the frequency query failed.
+                const auto frequency = stats ? device_->GetCommandQueue()->GetTimestampFreq() : 0;
+                upload.build = gpuMesher_.Record(cmd->GetGraphicsCommandList().Get(), *request.gpu, request.merge,
+                    Voxels::GpuMesher::MaxQuads, frequency > 1 ? frequency : 0);
                 if (stats) {
                     stats->inputBytes += upload.bytes;
                     stats->dispatchMs += Profiling::ElapsedMs(start, Clock::now());
                 }
             } else {
-                upload.version.quads = request.data.Indices32.size() / 6;
                 if (request.layout == MeshLayout::VoxelQuads)
                     upload.version.ranges = std::make_shared<Voxels::SurfaceRanges>(
                         Voxels::SurfaceRanges::Partition(request.data));
@@ -286,7 +290,12 @@ namespace Common {
                     stats->vertexBytes += indices ? vertices : 0;
                     stats->indexBytes += indices;
                 }
+                const auto cost=MeshCost(request.data);
                 upload.version.model = Voxels::VoxelModelBuilder::Upload(std::move(request.data), cmd, stats);
+                if (upload.version.model) {
+                    models_.push_back({upload.version.model,cost});
+                    modelBytes_=modelBytes_+cost;
+                }
             }
             upload.version.dirtySince = request.dirtySince;
             batch.push_back(std::move(upload));
@@ -306,6 +315,34 @@ namespace Common {
                 for (const auto& upload : submission.batch) u.inFlightBytes += upload.bytes;
             }
         }
+    }
+
+    Voxels::StreamMemory VoxelAssets::MeshCost(const GeometryGenerator::MeshData& data) {
+        if (data.Indices32.empty()) return {};
+        using Budget=Voxels::StreamBudget;
+        const auto vb=data.Vertices.size()*sizeof(Vertex), ib=data.Indices32.size()*sizeof(DWORD);
+        // NativeMesh owns the vectors, GBuffer keeps a CPU blob for each D3D buffer.
+        return {vb+ib+data.Vertices.capacity()*sizeof(Vertex)+data.Indices32.capacity()*sizeof(DWORD),
+                Budget::Aligned(vb)+Budget::Aligned(ib)};
+    }
+
+    Voxels::StreamMemory VoxelAssets::MeshUsage() const {
+        using Budget=Voxels::StreamBudget;
+        auto used=modelBytes_;
+        used.vram+=gpuMesher_.PoolSize()*Budget::Page;
+        for (const auto& [id,request] : pending_)
+            used=used+(request.gpu ? Voxels::StreamMemory{0,Budget::Page} : MeshCost(request.data));
+        return used;
+    }
+
+    void VoxelAssets::ReclaimMeshes() {
+        models_.erase(std::remove_if(models_.begin(),models_.end(),[&](const Allocation& item) {
+            if (!item.model.expired()) return false;
+            modelBytes_.ram-=item.cost.ram;
+            modelBytes_.vram-=item.cost.vram;
+            return true;
+        }),models_.end());
+        gpuMesher_.TrimPool();
     }
 
     bool VoxelAssets::UploadsFull() const {
@@ -333,12 +370,11 @@ namespace Common {
                 }
                 if (upload.build) {
                     auto ranges = std::make_shared<Voxels::SurfaceRanges>();
-                    const auto header = upload.build->ReadHeader(ranges->water);
+                    const auto header = upload.build->ReadHeader(ranges->water, stats ? &stats->gpuMeshMs : nullptr);
                     if (header.overflow)
                         throw DxException(L"GPU voxel mesh exceeded its quad capacity");
                     ranges->leaves = header.draw[1].InstanceCount;
                     ranges->opaque = header.draw[2].InstanceCount;
-                    upload.version.quads = header.attempted;
                     if (ranges->leaves || ranges->opaque)
                         upload.version.indirect = std::move(upload.build->mesh);
                     upload.version.ranges = std::move(ranges);

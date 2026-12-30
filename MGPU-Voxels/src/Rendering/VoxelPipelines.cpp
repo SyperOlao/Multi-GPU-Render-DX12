@@ -136,6 +136,12 @@ namespace Common {
         shaders[ShaderId::WaterVS] = std::make_unique<GShader>(water,VertexShader,waterMacros,"VS","vs_5_1");
         shaders[ShaderId::WaterPS] = std::make_unique<GShader>(water,PixelShader,waterMacros,"PS","ps_5_1");
         shaders[ShaderId::WaterGridPS] = std::make_unique<GShader>(water,PixelShader,waterMacros,"GridPS","ps_5_1");
+        const auto cover = L"Shaders\\SnowCover.hlsl";
+        const auto snowTile = tileId(Voxels::Tile::Snow);
+        const D3D_SHADER_MACRO snowMacros[] = {{"SNOW_TILE",snowTile.c_str()}, {nullptr,nullptr}};
+        shaders[ShaderId::SnowCoverVS] = std::make_unique<GShader>(cover,VertexShader,snowMacros,"VS","vs_5_1");
+        shaders[ShaderId::SnowCoverPS] = std::make_unique<GShader>(cover,PixelShader,snowMacros,"PS","ps_5_1");
+        shaders[ShaderId::SnowNormalsPS] = std::make_unique<GShader>(cover,PixelShader,snowMacros,"NormalsPS","ps_5_1");
         for (auto &&pair: shaders) {
             pair.second->LoadAndCompile();
         }
@@ -426,6 +432,19 @@ namespace Common {
         transparencyBlendDesc.LogicOp = D3D12_LOGIC_OP_NOOP;
         transparencyBlendDesc.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
         transparentPSO->SetRenderTargetBlendState(0, transparencyBlendDesc);
+
+        const auto snowPass = [&](const GraphicPSO& source, ShaderId ps) {
+            auto desc = source.GetPsoDescription();
+            desc.InputLayout = {nullptr,0};
+            desc.VS = shaders.at(ShaderId::SnowCoverVS)->GetShaderResource();
+            desc.PS = shaders.at(ps)->GetShaderResource();
+            auto pso = std::make_unique<GraphicPSO>();
+            pso->SetPsoDesc(desc);
+            pso->Initialize(device_);
+            return pso;
+        };
+        snowCoverPSO = snowPass(*voxelPSO,ShaderId::SnowCoverPS);
+        snowNormalsPSO = snowPass(*drawNormalsPso,ShaderId::SnowNormalsPS);
 
         auto water = voxelDesc;
         water.InputLayout = {nullptr,0};

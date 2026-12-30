@@ -82,8 +82,11 @@ namespace {
             SendDlgItemMessageW(hwnd, IDC_RADIUS_Y, TBM_SETRANGEMAX, TRUE, config.view.MaxRadiusY);
             SendDlgItemMessageW(hwnd, IDC_RADIUS_Y, TBM_SETPOS, TRUE, config.view.radiusY);
             ShowDistance(hwnd, config.view);
+            for (const auto label : {L"Авто · шаг 1, 2, 4", L"Полный · шаг 1", L"Шаг 1, 2"})
+                SendDlgItemMessageW(hwnd, IDC_LOD, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
+            SendDlgItemMessageW(hwnd, IDC_LOD, CB_SETCURSEL, config.view.lod, 0);
             CheckDlgButton(hwnd, IDC_STREAMING, dialog.streaming ? BST_CHECKED : BST_UNCHECKED);
-            for (const auto label : {L"Ясно", L"Дождь", L"Снег", L"Авто"})
+            for (const auto label : Common::WeatherNames)
                 SendDlgItemMessageW(hwnd, IDC_WEATHER, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
             const auto& weather = config.weather;
             SendDlgItemMessageW(hwnd, IDC_WEATHER, CB_SETCURSEL, static_cast<WPARAM>(weather.mode), 0);
@@ -125,6 +128,7 @@ namespace {
             case IDOK: {
                 auto next = dialog->config;
                 next.slot = Number(hwnd, IDC_SLOT);
+                next.view.lod = static_cast<int>(SendDlgItemMessageW(hwnd, IDC_LOD, CB_GETCURSEL, 0, 0));
                 next.world.generatorVersion = static_cast<unsigned>(
                     SendDlgItemMessageW(hwnd, IDC_GENERATOR, CB_GETCURSEL, 0, 0) + 1);
                 next.world.seed = Voxels::ParseSeed(Field(hwnd, IDC_SEED));

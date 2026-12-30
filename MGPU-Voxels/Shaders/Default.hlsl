@@ -1,6 +1,7 @@
 #include "Common.hlsl"
 
 #ifdef VOXEL
+#include "Overcast.hlsli"
 #include "VoxelLeaves.hlsli"
 cbuffer TerrainColumns : register(b2, space2)
 {
@@ -197,7 +198,7 @@ float4 PS(VertexOut pin) : SV_Target
     float distanceXZ = length(pin.PosW.xz - worldBuffer.EyePosW.xz);
     [branch] if (radius > 0 && distanceXZ > radius-16) {
         float haze = smoothstep(radius-16, radius+10, distanceXZ);
-        litColor.rgb = lerp(litColor.rgb, SkyMap.SampleLevel(gsamLinearWrap,-toEyeW,0).rgb, haze);
+        litColor.rgb = lerp(litColor.rgb, WeatherSky(SkyMap.SampleLevel(gsamLinearWrap,-toEyeW,0).rgb), haze);
     }
 #endif
     return litColor;

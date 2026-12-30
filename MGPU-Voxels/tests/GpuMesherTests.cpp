@@ -1,8 +1,10 @@
 #include "App/VoxelOptions.h"
 #include "Rendering/GpuMesher.h"
+#include "Rendering/GpuGenerator.h"
 #include "Surface.h"
 #include "Voxels/VoxelTerrain.h"
 #include "Voxels/TerrainStream.h"
+#include "Voxels/VoxelRaycast.h"
 #include "d3dUtil.h"
 #include <d3dcompiler.h>
 #include <dxgi1_6.h>
@@ -122,12 +124,40 @@ namespace {
             Validate();
         }
 
-        Mesh Run(const ChunkNeighbors& chunk, bool merge, UINT expected, UINT capacity = GpuMesher::MaxQuads) {
+        ID3D12CommandQueue* Queue() const { return queue.Get(); }
+
+        Mesh Run(const ChunkNeighbors& chunk, bool merge, UINT expected, UINT capacity = GpuMesher::MaxQuads,
+                 std::shared_ptr<const GpuBlocks> generated = {}, ChunkLod lod = {}) {
             ThrowIfFailed(allocator->Reset());
             ThrowIfFailed(cmd->Reset(allocator.Get(), nullptr));
-            auto job = mesher->Record(cmd.Get(), GpuMeshInput(chunk), merge, capacity);
-
+            const GpuMeshInput input(chunk,generated,lod);
+            auto job = mesher->Record(cmd.Get(),input,merge,capacity);
+            if (generated) {
+                Check(job.generated==generated && input.UploadBytes()==sizeof(MeshHeader)+6*256,
+                      "GPU center re-uploaded from CPU");
+                cmd->CopyBufferRegion(readback.Get(),0,job.mesh->buffer.Get(),
+                                      GpuMesher::HeaderOffset+sizeof(MeshHeader),input.blocks.size());
+            }
             Submit();
+            if (generated) {
+                const GpuMeshInput reference(chunk);
+                void* bytes=nullptr;
+                const D3D12_RANGE read{0,reference.blocks.size()}, noWrite{0,0};
+                ThrowIfFailed(readback->Map(0,&read,&bytes));
+                const bool equal=!std::memcmp(bytes,reference.blocks.data(),reference.blocks.size());
+                if (!equal) {
+                    const auto* ids=static_cast<BlockType*>(bytes);
+                    for (int i=0, shown=0; i<int(reference.blocks.size()) && shown<8; ++i) {
+                        if (ids[i]==reference.blocks[i]) continue;
+                        std::cerr << "LOD " << lod.level << " mask " << lod.detailed << " cell "
+                                  << i/324-1 << ',' << i/18%18-1 << ',' << i%18-1 << " expected "
+                                  << int(reference.blocks[i]) << " got " << int(ids[i]) << '\n';
+                        ++shown;
+                    }
+                }
+                readback->Unmap(0,&noWrite);
+                Check(equal,"GPU padded IDs differ from CPU center or halo");
+            }
             std::vector<UINT> water;
             const auto h = job.ReadHeader(water);
             ThrowIfFailed(allocator->Reset());
@@ -233,6 +263,165 @@ namespace {
         }
     }
 
+    void TestGeneration(Capture& capture) {
+        const auto backend=std::make_shared<GpuGenerator>(capture.Queue());
+        auto config=Common::VoxelOptions::Parse("--seed 17").config;
+        TerrainStream stream(config);
+        VoxelWorld region({},{});
+        Check(!stream.SetGpuGeneration(region,true,false) && !stream.GpuGeneration(),"Missing GPU fallback");
+        stream.SetGenerator(backend);
+        Check(stream.SetGpuGeneration(region,true,false),"Cannot enable GPU generation");
+        unsigned chunks=0, meshes=0;
+        const auto compare=[&](ChunkCoord center, bool mesh) {
+            const ChunkCoord lo{center.x-1,center.y-1,center.z-1}, hi{center.x+1,center.y+1,center.z+1};
+            stream.Open(region,config);
+            stream.Move(region,lo,hi);
+            FinishGeneration(stream,region,true);
+            VoxelWorld reference(lo,hi);
+            VoxelTerrain::Fill(reference,config.world);
+            for (const auto& [c,state] : region.Chunks()) {
+                Check(state.generated!=nullptr,"CPU fallback during GPU comparison");
+                ++chunks;
+                for (int i=0; i<VoxelChunk::Volume; ++i) {
+                    const auto p=GlobalCell(c,i);
+                    if (region.GetBlock(p)!=reference.GetBlock(p)) {
+                        std::cerr << "Version " << config.world.generatorVersion << " seed " << config.world.seed
+                                  << " cell " << p.x << ',' << p.y << ',' << p.z
+                                  << " expected " << int(reference.GetBlock(p)) << " got " << int(region.GetBlock(p)) << '\n';
+                        Check(false,"GPU terrain ID mismatch");
+                    }
+                }
+            }
+            if (!mesh) return;
+            const auto checkMeshes=[&] {
+                const auto ref=reference.Neighbors(center);
+                const auto expected=Faces(VoxelMesher::BuildGreedyMeshing(ref),ref.center);
+                const auto c=region.Neighbors(center);
+                const auto& source=region.Chunks().at(center).generated;
+                Check(source!=nullptr,"Lost GPU source");
+                for (const bool merge : {false,true}) {
+                    const auto cpu=merge ? VoxelMesher::BuildBinaryGreedy(c) : VoxelMesher::BuildCulling(c);
+                    const auto gpu=capture.Run(c,merge,UINT(expected.size()),GpuMesher::MaxQuads,source);
+                    Check(Faces(cpu,c.center)==expected && Faces(gpu,c.center)==expected,
+                          "Unit faces differ after GPU generation");
+                    CheckDrawOrder(gpu,cpu);
+                    ++meshes;
+                }
+            };
+            checkMeshes();
+            // The edit of the adjacent chunk must change the halo, without
+            // invalidating the immutable center. Two edits share one packed word.
+            const auto p=FirstCell(center);
+            for (const Cell q : {Cell{p.x-1,p.y+5,p.z+2},Cell{p.x,p.y+5,p.z+2},Cell{p.x,p.y+5,p.z+3}}) {
+                const auto old=reference.GetBlock(q);
+                const auto type=old==BlockType::Air ? BlockType::Wood : BlockType::Air;
+                Check(stream.Edit(region,q,type) && reference.SetBlock(q,type),"Boundary edit");
+                if (q.x<p.x) checkMeshes();
+            }
+            Check(!region.Chunks().at(center).generated,"Edited center still bound to old GPU buffer");
+            stream.Reload(region);
+            FinishGeneration(stream,region,true);
+            checkMeshes();
+            for (int level : {1,2}) {
+                region.SelectLods({center.x-(level==1 ? 4 : 8),center.y,center.z},
+                                  2,config.world.minY,config.world.maxY);
+                const auto& state=region.Chunks().at(center);
+                VoxelChunk scratch;
+                const auto reduced=region.MeshNeighbors(center,scratch);
+                const auto cpu=VoxelMesher::BuildBinaryGreedy(reduced);
+                const auto expected=Faces(cpu,reduced.center);
+                const auto lod=ChunkLod::Invariant(state.blocks) ? ChunkLod{} : state.lod;
+                const auto gpu=capture.Run(reduced,true,UINT(expected.size()),GpuMesher::MaxQuads,
+                                           state.generated,lod);
+                Check(Faces(gpu,reduced.center)==expected,"GPU LOD seam mismatch");
+                CheckDrawOrder(gpu,cpu);
+                ++meshes;
+            }
+            for (const auto& [c,entries] : stream.Edits()) {
+                const auto initial=VoxelTerrain::Generate(c,config.world);
+                for (const auto& [cell,edit] : entries)
+                    Check(!edit.pending && edit.original==initial[cell],"Unedited ID readback mismatch");
+            }
+            stream.ClearEdits();
+        };
+        for (unsigned version=1; version<=5; ++version) {
+            config.world.generatorVersion=version;
+            for (auto seed : {17u,0u,UINT32_MAX}) {
+                config.world.seed=seed;
+                compare(version==5 ? Locate(Lake).chunk : Locate(Tree).chunk,seed==17);
+            }
+        }
+        config.world.seed=17;
+        compare(Locate(Vein).chunk,true);
+        compare(Locate(Arch).chunk,true);
+        config.world.seaLevel=-1;
+        config.world.noiseStep=2;
+        config.world.entrancePercent=100;
+        compare({-2000000,-1,2000000},true);
+        config.world.noiseStep=256;
+        compare({INT_MAX/16-1,-4,INT_MIN/16+1},false);
+        config.world.generatorVersion=1;
+        compare({INT_MIN/16+1,0,INT_MAX/16-1},false);
+        std::cout << "GPU generation: " << chunks << " chunks, " << chunks*4096
+                  << " IDs, " << meshes << " padded buffers and meshes OK\n";
+
+        config=Common::VoxelOptions::Parse("--seed 17").config;
+        stream.Open(region,config);
+        stream.Move(region,{0,0,0},{1,0,0});
+        FinishGeneration(stream,region,true);
+        const Cell edge{15,15,7};
+        const auto before=region.GetBlock(edge);
+        const auto after=before==BlockType::Stone ? BlockType::Ore : BlockType::Stone;
+        Check(stream.SetGpuGeneration(region,false,true),"Switch to CPU");
+        stream.Pump(region);
+        Check(stream.Sample(region,edge).block==before,"Lost previous DDA snapshot");
+        Check(stream.Edit(region,edge,after),"Edit while switching");
+        const auto hit=Raycast(region,{15,17,7},{0,-1,0});
+        Check(hit && hit->block==edge,"DDA did not see edited snapshot while switching");
+        Check(stream.SetGpuGeneration(region,true,true),"Switch to GPU");
+        FinishGeneration(stream,region,true);
+        Check(region.GetBlock(edge)==after && region.Chunks().at({}).generated,"Lost edit in flight");
+        const auto submit=[&] {
+            stream.Reload(region);
+            const auto limit=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+            while (!backend->Outstanding()) {
+                Check(std::chrono::steady_clock::now()<limit,"No pending GPU readback");
+                stream.Pump(region);
+                std::this_thread::yield();
+            }
+        };
+        stream.Move(region,{},{});
+        submit();
+        Check(stream.Edit(region,edge,BlockType::Leaves),"Pending GPU revision");
+        Check(FinishGeneration(stream,region,true)>0 && region.GetBlock(edge)==BlockType::Leaves,
+              "Old GPU readback overwrote a newer edit");
+        submit();
+        Check(stream.SetGpuGeneration(region,false,true),"Cancel GPU readback");
+        Check(FinishGeneration(stream,region,true)>0 && region.GetBlock(edge)==BlockType::Leaves &&
+              !region.Chunks().at({}).generated,"Stale GPU ticket published after CPU switch");
+
+        // Return through a prefetched layer, then change the seed with
+        // a readback for the old world still in flight.
+        config.view.radiusXZ=config.view.radiusY=0;
+        stream.UpdateView(config);
+        stream.SetGpuGeneration(region,true,true);
+        stream.Follow(region,{});
+        FinishGeneration(stream,region,true);
+        const auto cached=region.Chunks().at({}).generated;
+        stream.Follow(region,{1,0,0});
+        stream.Follow(region,{});
+        Check(cached && region.Chunks().at({}).generated==cached &&
+              region.GetBlock(edge)==BlockType::Leaves,"Lost prefetched GPU snapshot");
+        FinishGeneration(stream,region,true);
+        submit();
+        ++config.world.seed;
+        stream.Open(region,config);
+        Check(FinishGeneration(stream,region,true)>0 &&
+              region.Chunks().at({}).blocks==VoxelChunk::Pack(VoxelTerrain::Generate({},config.world)),
+              "Readback crossed world identity");
+        std::cout << "Generator switches with pending readback and boundary edits OK\n";
+    }
+
     void Test(Capture& gpu) {
         const auto compare = [&](const ChunkNeighbors& chunk) {
             const auto greedy = VoxelMesher::BuildGreedyMeshing(chunk);
@@ -330,6 +519,22 @@ namespace {
         }
         std::cout << "3D streaming: 6 seams OK\n";
         {
+            const auto settings=Common::VoxelOptions::Parse("--seed 17").config.world;
+            for (auto point : {Lake,Entrance,Tree}) {
+                const auto c=Locate(point).chunk;
+                VoxelWorld pair{c,{c.x+1,c.y,c.z}};
+                VoxelTerrain::Fill(pair,settings);
+                for (int d : {3,6,7,5,2}) {
+                    pair.SelectLods({c.x-d,c.y,c.z},2,settings.minY,settings.maxY);
+                    for (const auto& [q,state] : pair.Chunks()) {
+                        VoxelChunk scratch;
+                        compare(pair.MeshNeighbors(q,scratch));
+                    }
+                }
+            }
+            std::cout << "LOD transitions: lake, cave and land OK\n";
+        }
+        {
             auto settings = Common::VoxelOptions::Parse("").config.world;
             settings.generatorVersion = WorldSettings::BiomeVersion;
             VoxelWorld area{{-2,-1,-1},{2,2,1}};
@@ -419,6 +624,7 @@ namespace {
 int main(int argc, char** argv) {
     try {
         Capture gpu(argc == 2 && std::string_view(argv[1]) == "--hardware");
+        TestGeneration(gpu);
         Test(gpu);
         std::cout << "GPU meshing and ExecuteIndirect OK\n";
         return 0;

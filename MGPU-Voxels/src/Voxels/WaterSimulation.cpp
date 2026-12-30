@@ -22,6 +22,7 @@ namespace Voxels {
     }
 
     void TerrainStream::RestoreWater(VoxelWorld& world, ChunkCoord c) {
+        RefreshDetail(world,c);
         if (config_.stage6) return;
         const auto& changes = Edits();
         if (changes.empty()) return;
@@ -196,15 +197,18 @@ namespace Voxels {
         }
         bool changed = false;
         // Hash-table iteration order must not affect the next active set.
+        std::set<ChunkCoord> affected;
         for (Cell p : sampled) {
             const auto& v = volumes.at(p);
             if (v.next == v.initial) continue;
             const auto type = v.next ? BlockType::Water : BlockType::Air;
             if (ApplyEdit(world,p,type,v.next,false)) {
                 if (changedCells) changedCells->push_back(p);
+                affected.insert(Locate(p).chunk);
                 changed = true;
             }
         }
+        for (const auto c : affected) RefreshDetail(world,c);
         return changed;
     }
 }

@@ -1,4 +1,5 @@
 #include "Common.hlsl"
+#include "Overcast.hlsli"
 
 
 struct VertexOut
@@ -36,5 +37,6 @@ VertexOut SKYMAP_VS(VertexIn vin)
 
 float4 SKYMAP_PS(VertexOut pin) : SV_Target
 {
-    return SkyMap.Sample(gsamLinearWrap, pin.PosL);
+    float4 sky = SkyMap.Sample(gsamLinearWrap, pin.PosL);
+    return float4(WeatherSky(sky.rgb),sky.a);
 }

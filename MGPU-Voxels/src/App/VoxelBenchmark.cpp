@@ -97,7 +97,8 @@ namespace Common {
             rows_.push_back({scene_, phase_, index_, Ms(now - previous_).count(),
                              stats.generationMs, stats.meshMs, uploadMs, latency, bytes,
                              frame.mainQuads, stats.rebuilt, frame.mainChunks, frame.voxelDraws,
-                             cpuSubmitMs_, memory.CurrentUsage});
+                             cpuSubmitMs_, memory.CurrentUsage, voxels.Terrain().GpuGeneration(),
+                             metrics_.generation, metrics_.uploads.gpuMeshMs, metrics_.firstDraws.AtPresent(now)});
         }
         previous_ = now;
         switch (phase_) {
@@ -144,7 +145,9 @@ namespace Common {
         file.exceptions(std::ios::failbit | std::ios::badbit);
         file << "width,height,chunks,scene,phase,index,frame_ms,generation_ms,mesh_cpu_ms,"
                 "upload_cpu_ms,latency_ms,bytes,quads,rebuilt,main_chunks,voxel_draws,mesher,"
-                "cpu_submit_ms,gpu_ms,gpu_upload_ms,local_vram_bytes\n";
+                "cpu_submit_ms,gpu_ms,gpu_upload_ms,local_vram_bytes,gpu_generation,terrain_prepare_ms,"
+                "block_generation_ms,block_edits_ms,block_readback_ms,block_readback_bytes,gpu_mesh_ms,"
+                "first_draw_count,mesh_latency_avg_ms,mesh_latency_max_ms\n";
         for (std::size_t i = 0; i < rows_.size(); ++i) {
             const auto& r = rows_[i];
             const auto& t = ticks[i];
@@ -154,7 +157,11 @@ namespace Common {
                  << r.generationMs << ',' << r.meshMs << ',' << r.uploadMs << ',' << r.latencyMs << ','
                  << r.bytes << ',' << r.quads << ',' << r.rebuilt << ',' << r.chunks << ',' << r.draws << ','
                  << mesher << ',' << r.cpuSubmitMs << ',' << (t[2]-t[0])*1000.0/frequency_ << ','
-                 << (t[1]-t[0])*1000.0/frequency_ << ',' << r.localBytes << '\n';
+                 << (t[1]-t[0])*1000.0/frequency_ << ',' << r.localBytes
+                 << ',' << r.gpuGeneration << ',' << r.generation.prepareMs << ',' << r.generation.generateMs
+                 << ',' << r.generation.editMs << ',' << r.generation.transferMs << ',' << r.generation.readbackBytes
+                 << ',' << r.gpuMeshMs << ',' << r.firstDraw.count << ',' << r.firstDraw.Mean()
+                 << ',' << r.firstDraw.maxMs << '\n';
         }
         file.close();
     }

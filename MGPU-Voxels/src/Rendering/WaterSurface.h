@@ -42,10 +42,14 @@ namespace Voxels {
         bool operator<(const WaterDraw& b) const {
             if (depth != b.depth) return depth > b.depth;
             // Scene traversal and GPU culling can both reorder equal-depth faces.
-            const auto key = [](const WaterQuad& q) {
-                return std::tie(q.origin.x,q.origin.y,q.origin.z,q.word);
-            };
-            return key(quad) < key(b.quad);
+            const auto& a=quad.origin;
+            const auto& other=b.quad.origin;
+            if (a.x!=other.x) return a.x<other.x;
+            if (a.y!=other.y) return a.y<other.y;
+            if (a.z!=other.z) return a.z<other.z;
+            return quad.word<b.quad.word;
         }
     };
+
+    void SortWater(std::vector<WaterDraw>& draws);
 }

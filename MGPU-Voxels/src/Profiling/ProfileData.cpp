@@ -1,23 +1,40 @@
 #include "ProfileData.h"
 #include <algorithm>
+#include <cmath>
 #include <iomanip>
 #include <locale>
 #include <numeric>
 #include <ostream>
 
 namespace Profiling {
-    std::optional<PassTimes> Decode(const Timestamps& ticks, std::uint64_t frequency) {
-        if (!frequency || !std::is_sorted(ticks.begin(), ticks.end())) return std::nullopt;
+    std::optional<PassTimes> Decode(const Timestamps& ticks, std::uint64_t frequency, bool generated, bool overlay) {
         PassTimes result{};
-        for (unsigned i = 0; i < PassCount; ++i)
-            result[i] = (ticks[i + 1] - ticks[i]) * (1000.0 / frequency);
+        if (generated) {
+            if (ticks[1] > ticks[GraphicsBegin]) return std::nullopt;
+            result[Index(Pass::Generation)] = GpuElapsedMs(ticks[0], ticks[1], frequency);
+            if (!std::isfinite(result[Index(Pass::Generation)])) return std::nullopt;
+        }
+        unsigned t = GraphicsBegin;
+        for (unsigned i = 0; i < Index(Pass::Generation); ++i) {
+            if (i == Index(Pass::ProfilerHud) && !overlay) continue;
+            result[i] = GpuElapsedMs(ticks[t], ticks[t + 1], frequency);
+            if (!std::isfinite(result[i])) return std::nullopt;
+            ++t;
+        }
         return result;
+    }
+
+    double GpuTotal(const PassTimes& times) {
+        return std::accumulate(times.begin(), times.end(), 0.0);
     }
 
     void History::Push(const Sample& sample) {
         const auto& work = sample.work;
         if (sample.firstDraw.count) lastDraw_ = sample.firstDraw;
-        if (work.rebuilt || work.uploadBytes || work.generationMs > 0 || work.meshMs > 0)
+        // Polling a blocked queue costs CPU time but does not change a chunk.
+        const auto& g = sample.metrics.generation;
+        const bool generated = g.started || g.applied || (work.generationMs > 0 && !g.pending && !g.inFlight && !g.stale);
+        if (work.rebuilt || work.uploadBytes || sample.metrics.scheduled || generated)
             change_ = sample;
         if (frames_.size() == Capacity) frames_.pop_front();
         frames_.push_back(sample);
@@ -77,7 +94,12 @@ namespace Profiling {
                "working_set_bytes,private_bytes,local_usage_bytes,local_budget_bytes,"
                "nonlocal_usage_bytes,nonlocal_budget_bytes,"
                "generation_pending,generation_in_flight,generation_started,generation_applied,"
-               "generation_stale,generation_paused\n";
+               "generation_stale,generation_paused,weather_ms,particles,display_frame_ms,"
+               "lod0,lod1,lod2,active_radius_xz,prefetch,terrain_ram_bytes,terrain_vram_bytes,"
+               "terrain_ram_limit_bytes,terrain_vram_limit_bytes,"
+               "gpu_generation,terrain_prepare_ms,block_generation_ms,block_edits_ms,"
+               "block_readback_ms,block_readback_bytes,gpu_mesh_ms,"
+               "gpu_generation_ms,gpu_profiler_ms,gpu_present_barrier_ms,gpu_resolve_ms\n";
     }
 
     void WriteRow(std::ostream& out, const Sample& s) {
@@ -89,10 +111,10 @@ namespace Profiling {
             << ',' << w.uploadBytes << ',' << w.rebuilt << ',' << w.mainChunks << ',' << w.quads
             << ',' << w.voxelDraws;
         if (s.gpu) {
-            for (double ms : *s.gpu) out << ',' << ms;
-            out << ',' << std::accumulate(s.gpu->begin(), s.gpu->end(), 0.0);
+            for (unsigned i = 0; i < ScenePassCount; ++i) out << ',' << (*s.gpu)[i];
+            out << ',' << GpuTotal(*s.gpu);
         } else {
-            for (unsigned i = 0; i < PassCount + 1; ++i) out << ',';
+            for (unsigned i = 0; i < ScenePassCount + 1; ++i) out << ',';
         }
         const auto& m = s.metrics;
         const auto& pool = m.workers;
@@ -126,6 +148,22 @@ namespace Profiling {
         }
         const auto& g = m.generation;
         out << ',' << g.pending << ',' << g.inFlight << ',' << g.started << ',' << g.applied
-            << ',' << g.stale << ',' << g.paused << '\n';
+            << ',' << g.stale << ',' << g.paused << ',' << m.weatherMs << ',' << m.particles << ',';
+        if (m.displayFrameMs>0) out << m.displayFrameMs;
+        for (auto count : m.lod) out << ',' << count;
+        out << ',' << m.activeRadius << ',' << m.prefetch << ',' << m.terrainRam << ',' << m.terrainVram
+            << ',' << m.ramLimit << ',' << m.vramLimit;
+        out << ',' << m.gpuGeneration << ',' << g.prepareMs;
+        for (double ms : {g.generateMs, g.editMs, g.transferMs}) {
+            out << ',';
+            if (std::isfinite(ms)) out << ms;
+        }
+        out << ',' << g.readbackBytes << ',';
+        if (std::isfinite(u.gpuMeshMs)) out << u.gpuMeshMs;
+        for (Pass pass : {Pass::Generation, Pass::ProfilerHud, Pass::PresentBarrier, Pass::Resolve}) {
+            out << ',';
+            if (s.gpu) out << (*s.gpu)[Index(pass)];
+        }
+        out << '\n';
     }
 }

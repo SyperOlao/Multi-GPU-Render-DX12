@@ -51,7 +51,8 @@ namespace Voxels {
         static constexpr int MaxRadiusY = 4;
         int radiusXZ = 3;
         int radiusY = 0;
-        // Reserved for the LOD and load controllers. Never affect generated blocks.
+        // Saved maximum step. Zero was reserved by older saves and selects automatic 1/2/4.
+        int MaxLod() const { return lod==0 ? 2 : lod-1; }
         int lod = 0;
         int fpsLimit = 0;
         std::optional<int> gpuTargetPercent;

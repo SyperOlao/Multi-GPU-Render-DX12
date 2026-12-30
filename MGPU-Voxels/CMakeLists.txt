@@ -48,6 +48,21 @@ target_link_libraries(DirectXDependencies INTERFACE
     d3d12 dxgi dxguid d3dcompiler windowscodecs
 )
 
+# Keep the renderer, tools and tests fully debuggable. The simulation runs
+# on the frame thread and needs inlining even with MSVC's debug STL and CRT.
+option(VOXEL_FAST_DEBUG "Optimize VoxelGeometry in Debug (disable for single stepping)" ON)
+if(VOXEL_FAST_DEBUG AND CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    # /RTC1 conflicts with /O2. Route the original flags to all other targets
+    # without changing the toolchain cache or the runtime library ABI.
+    string(REGEX MATCHALL "[-/](RTC1|Od|Ob0)" voxel_debug_flags "${CMAKE_CXX_FLAGS_DEBUG}")
+    foreach(flag IN LISTS voxel_debug_flags)
+        string(REPLACE "${flag}" "" CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG}")
+    endforeach()
+    add_compile_options(
+        "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Debug>>:$<IF:$<STREQUAL:$<TARGET_PROPERTY:NAME>,VoxelGeometry>,/O2;/Ob2;/Zo,${voxel_debug_flags}>>"
+    )
+endif()
+
 # Build the shared engine libraries.
 foreach(lib IN ITEMS Allocator Utils Graphics Common)
     # Nested benchmark services are not used by MGPU-Voxels.
@@ -68,6 +83,8 @@ add_library(VoxelGeometry STATIC
     src/Voxels/Weather.cpp
     src/Assets/BlockTiles.cpp
     src/Assets/BlockTiles.h
+    src/Rendering/GpuGenerator.cpp
+    src/Rendering/GpuGenerator.h
     src/Rendering/GpuMesher.cpp
     src/Rendering/GpuMesher.h
     src/Voxels/MeshScheduler.cpp
@@ -84,6 +101,9 @@ add_library(VoxelGeometry STATIC
     src/Voxels/BlockRegistry.h
     src/Voxels/WorldSettings.cpp
     src/Voxels/WorldSettings.h
+    src/Voxels/StreamBudget.h
+    src/Voxels/ChunkLod.cpp
+    src/Voxels/ChunkLod.h
     src/Voxels/VoxelChunk.cpp
     src/Voxels/VoxelChunk.h
     src/Voxels/VoxelMesher.cpp
@@ -104,14 +124,21 @@ target_link_libraries(VoxelGeometry PUBLIC Common)
 
 include(CTest)
 if(BUILD_TESTING)
-    add_executable(VoxelTests tests/VoxelTests.cpp tests/WorldSaveTests.cpp)
+    add_executable(VoxelTests tests/VoxelTests.cpp tests/WorldSaveTests.cpp tests/LodTests.cpp
+        src/Controllers/Camera/VoxelCameraController.cpp)
     target_link_libraries(VoxelTests PRIVATE VoxelGeometry)
+    # The camera controller pulls in the engine's PIX markers in Debug.
+    add_custom_command(TARGET VoxelTests POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${WinPixEventRuntime}/bin/x64/WinPixEventRuntime.dll" "$<TARGET_FILE_DIR:VoxelTests>"
+        VERBATIM
+    )
     add_executable(VoxelGpuTests tests/GpuMesherTests.cpp)
     target_link_libraries(VoxelGpuTests PRIVATE VoxelGeometry)
     add_dependencies(VoxelTests VoxelGpuTests)
     add_test(NAME VoxelGpuMeshing COMMAND VoxelGpuTests WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
     set_tests_properties(VoxelGpuMeshing PROPERTIES TIMEOUT 90)
-    foreach(suite IN ITEMS Palette Materials World Meshing Binary Visibility Streaming Streaming3D Generation Scheduler Settings Biomes Caves Features Water WaterFlow Weather Saves)
+    foreach(suite IN ITEMS Palette Materials World Meshing Binary Visibility Camera Streaming Streaming3D Lod Generation Scheduler Settings Biomes Caves Features Water WaterFlow Weather Saves)
         add_test(NAME Voxel${suite} COMMAND VoxelTests ${suite})
     endforeach()
     set_tests_properties(VoxelMaterials PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")

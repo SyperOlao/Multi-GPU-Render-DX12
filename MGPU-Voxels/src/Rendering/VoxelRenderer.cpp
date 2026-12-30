@@ -49,17 +49,20 @@ void VoxelRenderer::Resize(Window& window) {
 
 void VoxelRenderer::PrepareObjects(FrameResource& frame, const RenderScene& scene, VoxelAssets& assets) {
     frame.mainChunks = frame.voxelDraws = 0;
-    frame.mainQuads = 0;
     const auto frustum = CameraFrustum(*scene.camera);
     std::vector<ObjectConstants> constants;
     std::vector<const Voxels::SurfaceTile*> columns;
     std::vector<Voxels::WaterDraw> water;
+    water.reserve(frame.waterCount);
+    constants.reserve(scene.items.size());
     for (const auto& item : scene.items) {
         const auto& desc = item.renderable;
         auto version = assets.ResolveMesh(desc.mesh);
         const auto& model = version.model;
         const auto* ranges = version.ranges.get();
-        const bool hasWater=desc.shapedWater ? !desc.shapedWater->empty() : ranges && !ranges->water.empty();
+        // Maps suppress water. A water-only version has no main draw in that view.
+        const bool hasWater = !frame.showColumns &&
+            (desc.shapedWater ? !desc.shapedWater->empty() : ranges && !ranges->water.empty());
         if (!model && !version.indirect && !hasWater) continue;
 
         const bool voxel = version.layout == MeshLayout::VoxelQuads || hasWater;
@@ -68,9 +71,7 @@ void VoxelRenderer::PrepareObjects(FrameResource& frame, const RenderScene& scen
         if (voxel && inView) {
             if (version.dirtySince != Profiling::TimePoint{}) assets.ObserveMainDraw(desc.mesh);
             ++frame.mainChunks;
-            frame.mainQuads += version.quads;
-            // Maps show the original ground even below the water line.
-            if (hasWater && !frame.showColumns) {
+            if (hasWater) {
                 const auto addWater = [&](Voxels::WaterFace face) {
                     Voxels::WaterQuad quad{item.world.Translation(),face.word,face.drops,desc.visibility};
                     const float depth = Vector3::Transform(quad.Center(),scene.camera->view).z;
@@ -119,23 +120,54 @@ void VoxelRenderer::PrepareObjects(FrameResource& frame, const RenderScene& scen
             }
         }
     }
+    // Opaque powder writes depth before rain, splashes and water. One
+    // contiguous upload avoids remeshing terrain when the snow level changes.
+    frame.snowCount = scene.snowCover && !frame.showColumns ? UINT(scene.snowCover->size()) : 0u;
+    if (frame.snowCount) {
+        if (!frame.snowCover || frame.snowCover->GetElementCount()<frame.snowCount)
+            frame.snowCover=std::make_shared<StructuredUploadBuffer<Voxels::SnowCap>>(
+                device_,(frame.snowCount+255u)&~255u,L"Snow cover");
+        frame.snowCover->UploadBuffer::CopyData(0,scene.snowCover->data(),frame.snowCount*sizeof(Voxels::SnowCap));
+    }
+
     // Sort surfaces across chunk boundaries, including after camera rotation.
     // FrameRing has retired the previous owner of this upload buffer.
     // Bit 31 is free in the packed water format. Tagged instances share the
     // same sorted draw, including spray in front of and behind the waterline.
+    // Flow can split, remove or add faces after meshing. Count the selected
+    // instances before weather sprites join the same transparent draw.
+    frame.mainQuads = water.size();
     const auto count = scene.weather && !frame.showColumns ? UINT(scene.weather->size()) : 0u;
     if (!frame.effects || frame.effects->GetElementCount() < count)
         frame.effects = std::make_shared<StructuredUploadBuffer<Voxels::EffectData>>(
             device_,std::max(1u,(count+255u)&~255u),L"Weather instances");
-    UINT visible=0;
-    for (UINT i=0;i<count;++i) {
-        const auto& item = (*scene.weather)[i];
-        if (!frustum.Intersects(DirectX::BoundingSphere(item.center,1.6f))) continue;
-        const float depth = Vector3::Transform(item.center,scene.camera->view).z;
-        water.push_back({{item.center,0x80000000u | visible},depth});
-        frame.effects->CopyData(visible++,item.data);
+    if (count) {
+        // A conservative plane test is sufficient for particles. Transform
+        // the six planes once instead of rotating thousands of spheres.
+        DirectX::XMVECTOR planes[6];
+        frustum.GetPlanes(planes,planes+1,planes+2,planes+3,planes+4,planes+5);
+        DirectX::XMFLOAT4 bounds[6];
+        for (int i=0;i<6;++i) DirectX::XMStoreFloat4(bounds+i,planes[i]);
+        const auto outside = [&](const Vector3& p,float radius) {
+            for (const auto& b : bounds)
+                if (b.x*p.x+b.y*p.y+b.z*p.z+b.w>radius) return true;
+            return false;
+        };
+        UINT visible=0;
+        for (const auto& item : *scene.weather) {
+            const auto& fx=item.data;
+            // Streaks extend backwards from the tip. Stream width stores
+            // texture distance, so use the strip's actual half-edge vectors.
+            const float radius = fx.kind==float(Voxels::EffectKind::Stream)
+                ? fx.across.Length()+fx.along.Length()
+                : fx.width + (fx.kind==float(Voxels::EffectKind::Rain) ? 2*fx.height : fx.height);
+            if (outside(item.center,radius)) continue;
+            const float depth = Vector3::Transform(item.center,scene.camera->view).z;
+            water.push_back({{item.center,0x80000000u | visible},depth});
+            frame.effects->CopyData(visible++,fx);
+        }
     }
-    std::sort(water.begin(),water.end());
+    Voxels::SortWater(water);
     frame.waterCount = static_cast<UINT>(water.size());
     if (frame.waterCount && (!frame.water || frame.water->GetElementCount() < frame.waterCount))
         frame.water = std::make_shared<StructuredUploadBuffer<Voxels::WaterQuad>>(
@@ -208,10 +240,15 @@ void VoxelRenderer::PrepareFrame(FrameResource& frame, const RenderScene& scene,
     pass.SsaaMultilpier = scene.terrainRadius;
     pass.TotalTime = timer.TotalTime();
     pass.DeltaTime = timer.DeltaTime();
-    pass.AmbientLight = Vector4(0.25f, 0.25f, 0.35f, 1);
+    // Voxel shaders use ambient alpha for sky transmission. The same
+    // value drives the horizon, the sky box and its reflection in water.
+    const float clouds = frame.showColumns ? 0.f : scene.overcast;
+    pass.AmbientLight = Vector4(0.25f, 0.25f, 0.35f, 1.f-clouds);
     for (auto& light : pass.Lights)
         light.Strength = Vector3::Zero;
     std::copy(scene.directionalLights.begin(), scene.directionalLights.end(), pass.Lights);
+    if (clouds>0)
+        for (auto& light : pass.Lights) light.Strength *= 1.f-.78f*clouds;
     frame.passBuffer->CopyData(0, pass);
     PrepareSsao(frame, camera.projection);
 }
@@ -241,7 +278,10 @@ void VoxelRenderer::DrawLayer(const Commands& cmd, FrameResource& frame, RenderL
         if (normals && !item.writesNormals)
             continue;
         const bool voxel = item.layout == MeshLayout::VoxelQuads;
-        if (voxel) ++frame.voxelDraws;
+        if (voxel) {
+            ++frame.voxelDraws;
+            if (!shadow && !normals) frame.mainQuads += item.count;
+        }
         auto& pipeline = item.indirect ? pipelines_.Indirect(mode, grid)
                        : voxel ? pipelines_.VoxelSurface(mode,grid) : pipelines_.Get(mode);
         cmd->SetPipelineState(pipeline);
@@ -276,6 +316,16 @@ void VoxelRenderer::RecordShadow(const Commands& cmd, FrameResource& frame, Voxe
     cmd->FlushResourceBarriers();
 }
 
+void VoxelRenderer::DrawSnow(const Commands& cmd, FrameResource& frame, RenderMode mode) const {
+    if (!frame.snowCount) return;
+    cmd->SetPipelineState(pipelines_.SnowCover(mode));
+    cmd->SetRootShaderResourceView(StandardShaderSlot::Count + 1,*frame.snowCover);
+    cmd->SetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    cmd->Draw(18,frame.snowCount); // Top and the two camera-facing sides.
+    if (mode == RenderMode::Opaque) frame.mainQuads += 3ull * frame.snowCount;
+    ++frame.voxelDraws;
+}
+
 void VoxelRenderer::RecordNormals(const Commands& cmd, FrameResource& frame, VoxelAssets& assets) const {
     auto& ao = *targets_.ssao;
     cmd->SetViewports(&targets_.viewport, 1);
@@ -290,6 +340,7 @@ void VoxelRenderer::RecordNormals(const Commands& cmd, FrameResource& frame, Vox
     BindScene(cmd, frame, assets, 0);
     DrawLayer(cmd, frame, RenderLayer::Opaque, RenderMode::DrawNormalsOpaque);
     DrawLayer(cmd, frame, RenderLayer::AlphaCutout, RenderMode::DrawNormalsOpaqueDrop);
+    DrawSnow(cmd,frame,RenderMode::DrawNormalsOpaque);
     cmd->TransitionBarrier(ao.NormalMap(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     cmd->TransitionBarrier(ao.NormalDepthMap(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     cmd->FlushResourceBarriers();
@@ -318,6 +369,7 @@ void VoxelRenderer::RecordMain(const Commands& cmd, FrameResource& frame, VoxelA
     DrawLayer(cmd, frame, RenderLayer::Sky, RenderMode::SkyBox);
     DrawLayer(cmd, frame, RenderLayer::Opaque, RenderMode::Opaque, debug.showVoxelGrid);
     DrawLayer(cmd, frame, RenderLayer::AlphaCutout, RenderMode::OpaqueAlphaDrop, debug.showVoxelGrid);
+    DrawSnow(cmd,frame,RenderMode::Opaque);
     DrawLayer(cmd, frame, RenderLayer::Transparent, RenderMode::Transparent);
     if (frame.waterCount) {
         cmd->SetPipelineState(pipelines_.VoxelSurface(RenderMode::Transparent,debug.showVoxelGrid));
@@ -370,5 +422,6 @@ void VoxelRenderer::RecordFrame(const Commands& cmd, FrameResource& frame, Voxel
     if (probe) probe->Finish();
     cmd->TransitionBarrier(window.GetCurrentBackBuffer(), D3D12_RESOURCE_STATE_PRESENT);
     cmd->FlushResourceBarriers();
+    if (probe) probe->AfterPresentBarrier();
 }
 }

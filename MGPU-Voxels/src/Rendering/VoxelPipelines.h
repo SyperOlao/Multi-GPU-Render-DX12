@@ -25,6 +25,9 @@ namespace Common {
 
         GraphicPSO &VoxelSurface(RenderMode mode, bool grid) const;
         GraphicPSO &Indirect(RenderMode mode, bool grid) const;
+        GraphicPSO &SnowCover(RenderMode mode) const {
+            return mode==RenderMode::DrawNormalsOpaque ? *snowNormalsPSO : *snowCoverPSO;
+        }
 
     private:
         void BuildShadersAndInputLayout();
@@ -47,6 +50,7 @@ namespace Common {
         std::unordered_map<RenderMode, std::unique_ptr<GraphicPSO>> leafPSOs;
         std::unique_ptr<GraphicPSO> leafGridPSO, indirectLeafGridPSO;
         std::unique_ptr<GraphicPSO> waterPSO, waterGridPSO;
+        std::unique_ptr<GraphicPSO> snowCoverPSO, snowNormalsPSO;
         std::vector<D3D12_INPUT_ELEMENT_DESC> voxelInputLayout;
         std::vector<D3D12_INPUT_ELEMENT_DESC> defaultInputLayout;
         std::vector<D3D12_INPUT_ELEMENT_DESC> treeSpriteInputLayout;

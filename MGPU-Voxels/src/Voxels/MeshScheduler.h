@@ -52,6 +52,7 @@ namespace Voxels {
         struct Job {
             ChunkTicket ticket;
             Common::MeshingMode mode;
+            ChunkLod lod;
             VoxelChunk center;
             VoxelChunk sides[6];
         };

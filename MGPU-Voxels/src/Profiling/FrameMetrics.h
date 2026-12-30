@@ -2,6 +2,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <utility>
 
@@ -12,6 +13,40 @@ namespace Profiling {
     inline double ElapsedMs(TimePoint start, TimePoint end) {
         return std::chrono::duration<double, std::milli>(end - start).count();
     }
+
+    // Keep an incomplete batch missing even after summing several jobs.
+    // Subtract integer ticks first to preserve precision on long runs.
+    inline double GpuElapsedMs(std::uint64_t begin, std::uint64_t end, std::uint64_t frequency) {
+        if (!frequency || end < begin) return std::numeric_limits<double>::quiet_NaN();
+        return (end - begin) * (1000.0 / frequency);
+    }
+
+    // The title and HUD read the same completed interval. GPU readback
+    // latency and the number of samples in the graph cannot change the FPS.
+    class PresentRate {
+    public:
+        void Present(TimePoint now) {
+            if (!start_) start_=now;
+            else ++count_;
+            last_=now;
+        }
+        bool Refresh() {
+            if (!count_) return false;
+            const double elapsed=ElapsedMs(*start_,last_);
+            if (elapsed<1000.) return false;
+            frameMs_=elapsed/count_;
+            count_=0;
+            start_=last_;
+            return true;
+        }
+        double FrameMs() const { return frameMs_; }
+        void Reset() { *this={}; }
+    private:
+        std::optional<TimePoint> start_;
+        TimePoint last_{};
+        unsigned count_=0;
+        double frameMs_=0;
+    };
 
     struct WorkerSample {
         static constexpr unsigned Capacity = 4;
@@ -30,28 +65,29 @@ namespace Profiling {
     public:
         void Start(unsigned id, TimePoint now) { started_[id] = now; }
         void Stop(unsigned id, TimePoint now) {
-            busy_[id] += ElapsedMs(started_[id], now);
+            busy_[id] += ElapsedMs(*started_[id], now);
             started_[id] = {};
         }
         WorkerSample Sample(unsigned count, TimePoint now) {
             WorkerSample result;
             result.count = count;
-            result.intervalMs = ElapsedMs(previous_, now);
+            if (previous_) result.intervalMs = ElapsedMs(*previous_, now);
             for (unsigned i = 0; i < count; ++i) {
-                if (started_[i] != TimePoint{}) {
+                if (started_[i]) {
                     ++result.active;
-                    busy_[i] += ElapsedMs(started_[i], now);
+                    busy_[i] += ElapsedMs(*started_[i], now);
                     started_[i] = now;
                 }
-                result.threadMs[i] = std::exchange(busy_[i], 0.);
+                if (previous_) result.threadMs[i] = busy_[i];
+                busy_[i] = 0;
                 result.busyMs += result.threadMs[i];
             }
             previous_ = now;
             return result;
         }
     private:
-        TimePoint previous_{};
-        std::array<TimePoint, WorkerSample::Capacity> started_{};
+        std::optional<TimePoint> previous_;
+        std::array<std::optional<TimePoint>, WorkerSample::Capacity> started_{};
         std::array<double, WorkerSample::Capacity> busy_{};
     };
 
@@ -89,19 +125,28 @@ namespace Profiling {
         std::uint64_t vertexBytes = 0, indexBytes = 0, inputBytes = 0, inFlightBytes = 0;
         unsigned pending = 0, inFlight = 0, published = 0, discarded = 0;
         Latency submitToPublish;
+        double gpuMeshMs = 0;
     };
 
     struct GenerationMetrics {
         unsigned pending = 0, inFlight = 0, started = 0, applied = 0, stale = 0;
         bool paused = false;
+        double prepareMs = 0, generateMs = 0, editMs = 0, transferMs = 0;
+        std::uint64_t readbackBytes = 0;
     };
 
     struct FrameMetrics {
+        bool restartWorkers = false;
+        double displayFrameMs = 0;
         unsigned particles = 0;
         double weatherMs = 0;
         std::uint64_t weatherBytes = 0;
-        bool gpuMeshing = false, greedy = false, streaming = false;
+        bool gpuGeneration = false, gpuMeshing = false, greedy = false, streaming = false;
         unsigned resident = 0, dirtyBefore = 0, dirtyAfter = 0, scheduled = 0, stale = 0;
+        std::array<unsigned,3> lod{};
+        int activeRadius=0;
+        bool prefetch=false;
+        std::uint64_t terrainRam=0,terrainVram=0,ramLimit=0,vramLimit=0;
         WorkerSample workers;
         GenerationMetrics generation;
         UploadMetrics uploads;

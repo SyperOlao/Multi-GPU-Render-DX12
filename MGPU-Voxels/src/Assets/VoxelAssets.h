@@ -7,6 +7,7 @@
 #include "Scene/RenderScene.h"
 #include "Rendering/GpuMesher.h"
 #include "Voxels/VoxelMesher.h"
+#include "Voxels/StreamBudget.h"
 #include "AssetsLoader.h"
 #include "BlockTiles.h"
 #include "GModel.h"
@@ -26,7 +27,6 @@ namespace Common {
         struct ModelVersion {
             std::shared_ptr<GModel> model;
             MeshLayout layout = MeshLayout::Triangles;
-            std::size_t quads = 0;
             std::shared_ptr<const Voxels::IndirectMesh> indirect;
             Profiling::TimePoint dirtySince{};
             std::shared_ptr<const Voxels::SurfaceRanges> ranges;
@@ -63,11 +63,15 @@ namespace Common {
         void QueueMesh(MeshId id, GeometryGenerator::MeshData data, MeshLayout layout,
                        std::function<bool()> current = {}, Profiling::TimePoint dirtySince = {});
         void QueueGpuMesh(MeshId id, const Voxels::ChunkNeighbors& chunk, bool merge,
-                          std::function<bool()> current, Profiling::TimePoint dirtySince = {});
+                          std::function<bool()> current, Profiling::TimePoint dirtySince = {},
+                          std::shared_ptr<const Voxels::GpuBlocks> generated = {}, Voxels::ChunkLod lod = {});
         Batch RecordUploads(const std::shared_ptr<GCommandList>& cmd);
         void MarkSubmitted(Batch batch, UINT64 fence);
         bool Idle() const { return pending_.empty() && inFlight_.empty(); }
         bool UploadsFull() const;
+        static Voxels::StreamMemory MeshCost(const GeometryGenerator::MeshData& data);
+        Voxels::StreamMemory MeshUsage() const;
+        void ReclaimMeshes();
         void PublishCompletedUploads(const GCommandQueue& queue);
 
     private:
@@ -108,6 +112,10 @@ namespace Common {
         std::unordered_map<BuiltinMesh, MeshId> builtinMeshes_;
         std::unordered_map<MeshId, Request> pending_;
         std::deque<InFlight> inFlight_;
+        // Models can outlive their slot in a submitted frame or the retirement queue.
+        struct Allocation { std::weak_ptr<GModel> model; Voxels::StreamMemory cost; };
+        std::vector<Allocation> models_;
+        Voxels::StreamMemory modelBytes_{};
         Profiling::FrameMetrics* metrics_ = nullptr;
     };
 }

@@ -1,5 +1,5 @@
 #pragma once
-#include "TerrainStream.h"
+#include "Weather.h"
 #include <SimpleMath.h>
 #include <filesystem>
 #include <future>
@@ -31,11 +31,12 @@ namespace Voxels {
         const WorldConfig& Config() const { return initial_; }
         const std::optional<SavedCamera>& Camera() const { return camera_; }
         TerrainStream::Changes TakeEdits() { return std::move(loaded_); }
+        SnowState TakeSnow() { return std::move(snow_); }
 
         // All owner calls run on the game thread. The writer owns a snapshot.
-        void Update(const TerrainStream& terrain, const SavedCamera& camera,
+        void Update(const TerrainStream& terrain, const SavedCamera& camera, const SnowState& snow,
                     bool force = false, Clock::time_point now = Clock::now());
-        bool Flush(const TerrainStream& terrain, const SavedCamera& camera);
+        bool Flush(const TerrainStream& terrain, const SavedCamera& camera, const SnowState& snow);
         bool Busy() const { return writer_.valid(); }
         bool Dirty() const { return saved_!=revision_; }
         const std::string& Error() const { return error_; }
@@ -51,8 +52,10 @@ namespace Voxels {
         WorldConfig initial_;
         std::optional<SavedCamera> camera_;
         TerrainStream::Changes loaded_;
+        SnowState snow_;
         std::optional<std::uint32_t> token_;
         std::uint64_t revision_=1, saved_=0, submitted_=0;
+        std::uint64_t observedSnow_=0;
         std::uint64_t observed_=0, evictions_=0, submittedTerrain_=0, savedTerrain_=0;
         Clock::time_point next_ = Clock::now()+Interval;
         bool requested_=false;

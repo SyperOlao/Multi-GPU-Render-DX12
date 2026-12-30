@@ -1,20 +1,37 @@
 #include "WaterSurface.h"
 #include "Voxels/VoxelWorld.h"
+#include <algorithm>
 
 namespace Voxels {
+    void SortWater(std::vector<WaterDraw>& draws) {
+        std::sort(draws.begin(),draws.end());
+    }
+
     std::vector<WaterFace> ShapeWater(const VoxelWorld& world, ChunkCoord c,
                                       const std::vector<unsigned>& faces) {
         // A shared corner always samples the same four global cells, including
         // diagonal chunks. A column connected to water above must meet its base.
         constexpr int n = VoxelChunk::Size;
+        if (faces.empty()) return {};
         const auto base = FirstCell(c);
+        // Unpack fractional levels once, with a one-cell border. Even a
+        // merged lake surface needs only 3x3 chunk lookups per layer.
+        const VoxelChunk* blocks[2][3][3]{};
+        std::uint8_t missing[n][n+2][n+2]{};
         std::uint8_t drops[n][n+1][n+1]{};
         for (int dx=-1; dx<=1; ++dx) for (int dz=-1; dz<=1; ++dz) {
             const ChunkCoord neighbor{c.x+dx,c.y,c.z+dz};
+            for (int dy=0;dy<=1;++dy) {
+                const auto it=world.Chunks().find({neighbor.x,c.y+dy,neighbor.z});
+                if (it!=world.Chunks().end()) blocks[dy][dx+1][dz+1]=&it->second.blocks;
+            }
             const auto chunk = world.PartialWater().find(neighbor);
             if (chunk==world.PartialWater().end()) continue;
             for (const auto& [index,level] : chunk->second) {
                 const Cell p = GlobalCell(neighbor,index);
+                const int u=p.x-base.x, v=p.z-base.z;
+                if (u < -1 || u>n || v < -1 || v>n) continue;
+                missing[p.y-base.y][u+1][v+1]=std::uint8_t(VoxelWorld::FullWater-level);
                 for (int x=p.x-base.x; x<=p.x-base.x+1; ++x)
                     for (int z=p.z-base.z; z<=p.z-base.z+1; ++z)
                         if (x>=0 && x<=n && z>=0 && z<=n) drops[p.y-base.y][x][z] = 255;
@@ -23,7 +40,19 @@ namespace Voxels {
         const auto drop = [&](int x,int y,int z) -> unsigned {
             auto& cache = drops[y][x][z];
             if (cache!=255) return cache;
-            return cache = static_cast<std::uint8_t>(world.WaterDrop({base.x+x,base.y+y,base.z+z}));
+            // Same rule as WaterDrop, but no tree searches per corner.
+            unsigned total=0, count=0;
+            for (int i=x;i<=x+1;++i) for (int j=z;j<=z+1;++j) {
+                const int a=i+n-1, b=j+n-1;
+                const auto* layer=blocks[0][a/n][b/n];
+                if (!layer || layer->GetBlock(a%n,y,b%n)!=BlockType::Water) continue;
+                const auto* above=y==n-1 ? blocks[1][a/n][b/n] : layer;
+                if (above && above->GetBlock(a%n,(y+1)%n,b%n)==BlockType::Water)
+                    return cache=0;
+                total+=missing[y][i][j];
+                ++count;
+            }
+            return cache=std::uint8_t(count ? 128*total/(VoxelWorld::FullWater*count) : 0);
         };
         std::vector<WaterFace> result;
         result.reserve(faces.size());

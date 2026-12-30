@@ -1,6 +1,7 @@
 #pragma once
 #include "Enums.h"
 #include "Voxels/WorldSettings.h"
+#include "Voxels/StreamBudget.h"
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -8,10 +9,11 @@
 namespace Common {
     struct VoxelOptions {
         int benchmarkRadius = 0;
-        bool gpu = false;
+        bool gpu = false, gpuGeneration = false;
         bool resume = true, overrideWeather = false, disableFalls = false;
         MeshingMode mode = MeshingMode::Greedy;
         Voxels::WorldConfig config;
+        Voxels::StreamMemory limits=Voxels::StreamBudget{}.limit;
 
         static VoxelOptions Parse(const std::string& commandLine) {
             VoxelOptions options;
@@ -24,8 +26,23 @@ namespace Common {
                 else if (arg == "--benchmark-large") options.benchmarkRadius = 3;
                 else if (arg == "--gpu") gpu = true;
                 else if (arg == "--cpu") gpu = false;
+                else if (arg == "--generator") {
+                    std::string backend;
+                    if (!(args >> backend) || (backend!="cpu" && backend!="gpu"))
+                        throw std::invalid_argument("Expected --generator cpu|gpu.");
+                    options.gpuGeneration = backend=="gpu";
+                }
                 else if (arg == "--culling") options.mode = MeshingMode::Culling;
                 else if (arg == "--stage6") options.config.stage6 = true;
+                else if (arg=="--ram-mib" || arg=="--vram-mib") {
+                    std::string number;
+                    const bool ram=arg=="--ram-mib";
+                    if (!(args >> number)) throw std::invalid_argument("Expected a memory limit in MiB.");
+                    const auto mib=Voxels::ParseSeed(number);
+                    if (mib<(ram ? 128u : 64u))
+                        throw std::invalid_argument("Minimum terrain budget is 128 MiB RAM and 64 MiB VRAM.");
+                    (ram ? options.limits.ram : options.limits.vram)=mib*Voxels::StreamBudget::MiB;
+                }
                 else if (arg == "--no-waterfalls") {
                     options.disableFalls = true;
                     options.config.weather.waterfalls = false;

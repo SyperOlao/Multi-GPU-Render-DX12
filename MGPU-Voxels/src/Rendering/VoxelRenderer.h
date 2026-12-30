@@ -38,6 +38,7 @@ namespace Common {
         void BindScene(const Commands& cmd, FrameResource& frame, VoxelAssets& assets, UINT pass) const;
         void DrawLayer(const Commands& cmd, FrameResource& frame, RenderLayer layer, RenderMode mode,
                        bool grid = false) const;
+        void DrawSnow(const Commands& cmd, FrameResource& frame, RenderMode mode) const;
         void RecordShadow(const Commands& cmd, FrameResource& frame, VoxelAssets& assets) const;
         void RecordNormals(const Commands& cmd, FrameResource& frame, VoxelAssets& assets) const;
         void RecordMain(const Commands& cmd, FrameResource& frame, VoxelAssets& assets,

@@ -17,6 +17,7 @@ namespace Voxels {
                 const ChunkCoord c{x,y,z};
                 auto& state=chunks_.emplace_hint(chunks_.end(),c,source.chunks_.at(c))->second;
                 state.dirty=false;
+                state.generated.reset(); // Weather needs only the CPU snapshot.
                 if (const auto it=source.levels_.find(c);it!=source.levels_.end())
                     levels_.emplace_hint(levels_.end(),*it);
             }
@@ -90,8 +91,10 @@ namespace Voxels {
         MarkDirty({c.x,c.y,c.z+1});
     }
 
-    void VoxelWorld::Replace(ChunkCoord c, VoxelChunk blocks) {
-        auto& current = chunks_.at(c).blocks;
+    void VoxelWorld::Replace(ChunkCoord c, VoxelChunk blocks, std::shared_ptr<const GpuBlocks> generated) {
+        auto& state = chunks_.at(c);
+        state.generated = std::move(generated);
+        auto& current = state.blocks;
         levels_.erase(c);
         if (current == blocks) return;
         current = std::move(blocks);
@@ -116,7 +119,7 @@ namespace Voxels {
         blockedPrefix_ = 0;
         ++worldId_;
         for (auto& [c,state] : chunks_) {
-            state.loading = false;
+            state.loading = state.refreshing = false;
             MarkDirty(c);
         }
     }
@@ -154,11 +157,12 @@ namespace Voxels {
         return chunk ? chunk->GetBlock(p.x, p.y, p.z) : BlockType::Air;
     }
 
-    void VoxelWorld::MarkDirty(const ChunkCoord c) {
+    void VoxelWorld::MarkDirty(const ChunkCoord c, bool lodOnly) {
         const auto it = chunks_.find(c);
         if (it == chunks_.end()) return;
         // A dirty neighbor also invalidates any running snapshot of this chunk.
         it->second.revision = ++revision_;
+        if (!it->second.dirty || !lodOnly) it->second.lodOnly=lodOnly;
         if (it->second.dirty) return;
 
         dirty_.push_back(c);
@@ -222,6 +226,8 @@ namespace Voxels {
             if (type != BlockType::Water || WaterLevel(global) == level) return false;
         } else if (!blocks.SetBlock(p.x, p.y, p.z, type)) return false;
 
+        // An immutable GPU snapshot cannot represent subsequent local writes.
+        if (type != previous) it->second.generated.reset();
         if (type == BlockType::Water && level < FullWater) {
             levels_[c][CellIndex(p)] = static_cast<std::uint8_t>(level);
         } else if (previous == BlockType::Water) {
@@ -231,6 +237,8 @@ namespace Voxels {
                 if (chunk->second.empty()) levels_.erase(chunk);
             }
         }
+        // A newly wet or drained coarse cell can also change the shape of its solids.
+        if (flow && type!=previous && it->second.lod.level) MarkDirty(c);
         // Both meshers only consume occupancy. Heights are applied at publication.
         if (type == previous || flow) return true;
 
@@ -247,6 +255,36 @@ namespace Voxels {
         if (p.z == 0) MarkDirty({c.x, c.y, c.z - 1});
         if (p.z == edge) MarkDirty({c.x, c.y, c.z + 1});
         return true;
+    }
+
+    void VoxelWorld::SelectLods(ChunkCoord camera, int maxLevel, int minY, int maxY) {
+        lodCounts_={};
+        for (auto& [c,state] : chunks_) {
+            auto& lod=state.lod;
+            const int next=ChunkLod::Select(c,camera,lod.level,maxLevel);
+            const int y=FirstCell(c).y;
+            const int first=std::max(0,minY-y), end=std::min(VoxelChunk::Size,maxY+1-y);
+            if ((next!=lod.level || (next && (first!=lod.firstY || end!=lod.endY))) &&
+                !ChunkLod::Invariant(state.blocks)) MarkDirty(c,true);
+            ++lodCounts_[next];
+            lod.level=next;
+            lod.firstY=first;
+            lod.endY=end;
+        }
+    }
+
+    void VoxelWorld::SetDetailMask(ChunkCoord c, std::uint64_t mask) {
+        auto& lod=chunks_.at(c).lod;
+        if (lod.level && lod.detailed!=mask) MarkDirty(c);
+        lod.detailed=mask;
+    }
+
+    ChunkNeighbors VoxelWorld::MeshNeighbors(ChunkCoord c, VoxelChunk& scratch) const {
+        const auto n=Neighbors(c);
+        const auto& lod=chunks_.at(c).lod;
+        if (!lod.level || ChunkLod::Invariant(n.center)) return n;
+        scratch=lod.Reduce(n.center);
+        return {scratch,n.minusX,n.plusX,n.minusY,n.plusY,n.minusZ,n.plusZ};
     }
 
     ChunkNeighbors VoxelWorld::Neighbors(const ChunkCoord c) const {

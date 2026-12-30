@@ -1,5 +1,6 @@
 #pragma once
 #include "d3dApp.h"
+#include "Controllers/Camera/VoxelCameraController.h"
 #include "FrameResource.h"
 #include "App/VoxelBenchmark.h"
 #include "App/VoxelOptions.h"
@@ -20,6 +21,7 @@ namespace Common {
 
     private:
         LRESULT MsgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) override;
+        void ResetInput(HWND hwnd);
         void OnResize() override;
         void CalculateFrameStats() override;
         void Update(const GameTimer& timer) override;
@@ -37,8 +39,10 @@ namespace Common {
         SceneModules modules_;
         VoxelModule* voxels_ = nullptr;
         std::optional<CameraView> pickCamera_;
+        VoxelLookInput look_;
         VoxelRenderer renderer_;
         FrameRing frames_;
+        Profiling::PresentRate rate_;
         FrameResource* prepared_ = nullptr;
         DebugOptions debug_;
         VoxelOptions options_;

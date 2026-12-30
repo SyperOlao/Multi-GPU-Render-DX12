@@ -87,7 +87,7 @@ namespace Voxels {
             if (*occupied) {
                 std::optional<double> contact = enter;
                 if (world && !world->PartialWater().empty() && world->GetBlock(current)==BlockType::Water &&
-                    !world->Chunks().at(Locate(current).chunk).loading)
+                    world->Chunks().at(Locate(current).chunk).Readable())
                     contact = WaterContact(*world,current,o,d,enter,std::min(t,leave));
                 if (contact) {
                     if (fraction) *fraction = static_cast<float>(*contact);
@@ -122,7 +122,7 @@ namespace Voxels {
         const auto hit = TraceGrid(world.MinCell(),world.EndCell(),[&](Cell p) -> std::optional<bool> {
             const auto [c, local] = Locate(p);
             const auto& chunk = world.Chunks().at(c);
-            if (chunk.loading) {
+            if (!chunk.Readable()) {
                 result.type = BlockType::Air; // Stop without spawning a splash.
                 return true;
             }
@@ -147,7 +147,7 @@ namespace Voxels {
         return TraceGrid(lo, hi, [&](Cell p) -> std::optional<bool> {
             const auto [c, local] = Locate(p);
             const auto& state = world.Chunks().at(c);
-            if (state.loading) return {}; // Never pick through a layer of unknown blocks.
+            if (!state.Readable()) return {}; // Never pick through a layer of unknown blocks.
             const auto type = state.blocks.GetBlock(local.x,local.y,local.z);
             return Definition(type).pickable && !(water == WaterPick::Through && type == BlockType::Water);
         }, origin, direction, renderOrigin, nullptr, &world);

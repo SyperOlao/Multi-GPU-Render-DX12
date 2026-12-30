@@ -1,4 +1,5 @@
 #include "Common.hlsl"
+#include "Overcast.hlsli"
 #include "VoxelQuad.hlsli"
 
 struct WaterQuad { float3 origin; uint word; uint drops; float visibility; };
@@ -52,9 +53,9 @@ float4 WaterColor(WaterVertex p, bool front)
     float3 normal = normalize(p.normal + float3(ripple.x,0,ripple.y)*0.055*abs(p.normal.y));
     if (!front) normal = -normal;
     float grazing = pow(1.0 - saturate(dot(normal, eye)), 5.0);
-    float3 reflected = SkyMap.Sample(gsamLinearWrap, reflect(-eye,normal)).rgb;
+    float3 reflected = WeatherSky(SkyMap.Sample(gsamLinearWrap, reflect(-eye,normal)).rgb);
     float light = CalcShadowFactor(mul(float4(p.world,1), worldBuffer.ShadowTransform));
-    float3 tint = water.rgb * (0.62 + 0.38 * light);
+    float3 tint = water.rgb * (0.62 + 0.38 * light) * (.58+.42*worldBuffer.AmbientLight.a);
     // The underside is visible while submerged. It transmits the sky above.
     float3 color = front ? lerp(tint, reflected, 0.10 + 0.58 * grazing) : tint;
     float radius = worldBuffer.padding;

@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory)][string]$Results,
     [string]$Bin,
-    [ValidateRange(1,100)][int]$Runs = 3
+    [ValidateRange(1,100)][int]$Runs = 3,
+    [ValidateSet('cpu','gpu')][string]$Generator = 'cpu'
 )
 $ErrorActionPreference = 'Stop'
 $modes = @('cpu-greedy','gpu-merge','cpu-culling','gpu-culling')
@@ -19,6 +20,7 @@ if ($Bin) {
         foreach ($size in 4,36) {
             foreach ($mode in $modes[$order]) {
                 $flags = if ($size -eq 4) { '--benchmark' } else { '--benchmark-large' }
+                $flags += " --generator $Generator"
                 if ($mode -like 'gpu-*') { $flags += ' --gpu' }
                 if ($mode -like '*-culling') { $flags += ' --culling' }
                 $process = Start-Process -FilePath $exe -WorkingDirectory $binPath -ArgumentList $flags -WindowStyle Hidden -Wait -PassThru
@@ -43,6 +45,9 @@ $summary = foreach ($size in 4,36) {
             if ($rows[0].mesher.Replace(' ','-') -ne $mode -or [int]$rows[0].chunks -ne $size) {
                 throw "Wrong mode or scene size: $file"
             }
+            if ([int]$rows[0].gpu_generation -ne [int]($Generator -eq 'gpu')) {
+                throw "Unexpected generator or CPU fallback: $file"
+            }
             $rows
         }
         foreach ($scene in 'F5','F7','F8') {
@@ -58,6 +63,7 @@ $summary = foreach ($size in 4,36) {
             [pscustomobject]@{
                 chunks = $size
                 mesher = $mode
+                generator = $Generator
                 scene = $scene
                 runs = $Runs
                 fill_min_ms = Get-PercentileMs $latency 0

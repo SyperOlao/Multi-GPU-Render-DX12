@@ -1,4 +1,6 @@
 #include "GpuMesher.h"
+#include "Profiling/FrameMetrics.h"
+#include "GpuGenerator.h"
 #include "d3dUtil.h"
 #include <d3dcompiler.h>
 #include <cstddef>
@@ -9,11 +11,26 @@
 
 namespace Voxels {
     using namespace PEPEngine::Utils;
-    static_assert(VoxelChunk::Size == 16 && sizeof(GpuMeshInput) == sizeof(MeshHeader) + 18*18*18);
-    static_assert(GpuMesher::HeaderOffset + sizeof(GpuMeshInput) <= D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+    static_assert(VoxelChunk::Size == 16 && GpuMeshInput::MaxBytes == sizeof(MeshHeader) + 18*18*18);
+    static_assert(GpuMesher::HeaderOffset + GpuMeshInput::MaxBytes <= D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
 
-    GpuMeshInput::GpuMeshInput(const ChunkNeighbors& chunk) {
+    GpuMeshInput::GpuMeshInput(const ChunkNeighbors& chunk, std::shared_ptr<const GpuBlocks> source, ChunkLod detail)
+        : generated(std::move(source)), lod(detail) {
         constexpr int n = VoxelChunk::Size;
+        if (generated) {
+            // Snapshot only the six current faces. They can come from CPU
+            // edits, a streaming border, another generator or an absent chunk.
+            for (int i=0; i<n; ++i) for (int j=0; j<n; ++j) {
+                const int k=i*n+j;
+                blocks[k]         = chunk.GetBlock(-1,i,j);
+                blocks[k+n*n]     = chunk.GetBlock(n,i,j);
+                blocks[k+2*n*n]   = chunk.GetBlock(i,-1,j);
+                blocks[k+3*n*n]   = chunk.GetBlock(i,n,j);
+                blocks[k+4*n*n]   = chunk.GetBlock(i,j,-1);
+                blocks[k+5*n*n]   = chunk.GetBlock(i,j,n);
+            }
+            return;
+        }
         for (int x = -1; x <= n; ++x)
             for (int y = -1; y <= n; ++y)
                 for (int z = -1; z <= n; ++z) {
@@ -25,9 +42,10 @@ namespace Voxels {
 
     namespace {
         // One DWORD per global ID. Pad the array for HLSL uint4 indexing.
+        constexpr UINT TimingOffset = sizeof(MeshHeader)+GpuMesher::HeaderOffset;
         constexpr UINT TableWords = (BlockCount + 3u) & ~3u;
-        constexpr UINT SettingWords = 4 + TableWords;
-        static_assert(SettingWords + 4 <= D3D12_MAX_ROOT_COST); // Two root UAVs.
+        constexpr UINT SettingWords = 8 + TableWords;
+        static_assert(SettingWords + 8 <= D3D12_MAX_ROOT_COST); // Two root UAVs and two SRVs.
         static_assert(MaterialCount * 16 * sizeof(UINT) <= 32 * 1024);
         static_assert(MaterialCount <= 256 && TileCount <= 256);
         constexpr auto BlockTable = [] {
@@ -61,11 +79,13 @@ namespace Voxels {
     }
 
     GpuMesher::GpuMesher(ID3D12Device* device) : device_(device) {
-        CD3DX12_ROOT_PARAMETER params[3];
+        CD3DX12_ROOT_PARAMETER params[5];
         params[0].InitAsUnorderedAccessView(0);
         params[1].InitAsConstants(SettingWords, 0);
         params[2].InitAsUnorderedAccessView(1);
-        const CD3DX12_ROOT_SIGNATURE_DESC desc(3, params);
+        params[3].InitAsShaderResourceView(0);
+        params[4].InitAsShaderResourceView(1);
+        const CD3DX12_ROOT_SIGNATURE_DESC desc(5, params);
         ComPtr<ID3DBlob> blob;
         ThrowIfFailed(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr));
         ThrowIfFailed(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
@@ -83,11 +103,13 @@ namespace Voxels {
             state.CS = {code->GetBufferPointer(), code->GetBufferSize()};
             ThrowIfFailed(device->CreateComputePipelineState(&state, IID_PPV_ARGS(&pso)));
         };
+        pipeline("ReduceLod", reduce_);
+        pipeline("PackHalo", halo_);
         pipeline("Build", build_);
         pipeline("Finish", finish_);
 
         // One count and at most one quad per cell in each (face, slice, material)
-        // partition. Only the two dispatches use this buffer, in direct queue order.
+        // partition. ReduceLod uses its first 512 words before Build starts.
         constexpr UINT side = VoxelChunk::Size;
         constexpr UINT partitions = 6 * side * MaterialCount;
         mergeScratch_ = Buffer(device, D3D12_HEAP_TYPE_DEFAULT, partitions * (1 + side*side) * sizeof(UINT),
@@ -99,18 +121,33 @@ namespace Voxels {
         ThrowIfFailed(device->CreateCommandSignature(&draw, nullptr, IID_PPV_ARGS(&signature_)));
     }
 
+    void GpuMesher::TrimPool() {
+        // Frame and submission references protect buffers still being read.
+        // Leave one small batch reusable instead of retaining a peak-sized world.
+        unsigned spare=0;
+        meshes_.erase(std::remove_if(meshes_.begin(),meshes_.end(),[&](const auto& item) {
+            return item.use_count()==1 && ++spare>12;
+        }),meshes_.end());
+    }
+
     GpuBuild GpuMesher::Record(ID3D12GraphicsCommandList* cmd, const GpuMeshInput& input,
-                               bool merge, UINT capacity) {
+                               bool merge, UINT capacity, UINT64 frequency) {
         if (capacity > MaxQuads) throw std::invalid_argument("Invalid GPU quad capacity");
         GpuBuild job;
+        job.generated=input.generated;
+        if (frequency && !stamps_) {
+            const D3D12_QUERY_HEAP_DESC desc{D3D12_QUERY_HEAP_TYPE_TIMESTAMP,2,0};
+            if (FAILED(device_->CreateQueryHeap(&desc,IID_PPV_ARGS(&stamps_)))) frequency=0;
+        }
+        job.frequency=frequency;
         job.mesh = Acquire(meshes_, [&] {
-            return IndirectMesh{Buffer(device_.Get(), D3D12_HEAP_TYPE_DEFAULT, HeaderOffset + sizeof(input),
+            return IndirectMesh{Buffer(device_.Get(), D3D12_HEAP_TYPE_DEFAULT, HeaderOffset + GpuMeshInput::MaxBytes,
                 D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), signature_};
         });
         job.transfer = Acquire(transfers_, [&] {
             return MeshTransfer{
-                Buffer(device_.Get(), D3D12_HEAP_TYPE_UPLOAD, sizeof(input), D3D12_RESOURCE_STATE_GENERIC_READ),
-                Buffer(device_.Get(), D3D12_HEAP_TYPE_READBACK, sizeof(MeshHeader) + HeaderOffset,
+                Buffer(device_.Get(), D3D12_HEAP_TYPE_UPLOAD, GpuMeshInput::MaxBytes, D3D12_RESOURCE_STATE_GENERIC_READ),
+                Buffer(device_.Get(), D3D12_HEAP_TYPE_READBACK, TimingOffset + 2*sizeof(UINT64),
                        D3D12_RESOURCE_STATE_COPY_DEST)};
         });
 
@@ -118,23 +155,46 @@ namespace Voxels {
         const D3D12_RANGE noRead{0,0};
         auto* upload = job.transfer->upload.Get();
         ThrowIfFailed(upload->Map(0, &noRead, &data));
-        std::memcpy(data, &input, sizeof(input));
+        std::memcpy(data, &input.reset, sizeof(MeshHeader));
+        std::memcpy(static_cast<char*>(data)+sizeof(MeshHeader),input.blocks.data(),
+                    input.UploadBytes()-sizeof(MeshHeader));
         upload->Unmap(0, nullptr);
 
         // These private buffers never enter the engine state tracker. All stages
         // run on the same direct list, before the first graphics PSO is bound.
         auto* output = job.mesh->buffer.Get();
         // New and retired buffers start in COMMON. The copy promotes to COPY_DEST.
-        cmd->CopyBufferRegion(output, HeaderOffset, upload, 0, sizeof(input));
+        cmd->CopyBufferRegion(output, HeaderOffset, upload, 0,
+                              job.generated ? sizeof(MeshHeader) : input.UploadBytes());
         auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(output, D3D12_RESOURCE_STATE_COPY_DEST,
                                                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         cmd->ResourceBarrier(1, &barrier);
         cmd->SetComputeRootSignature(root_.Get());
         cmd->SetComputeRootUnorderedAccessView(0, output->GetGPUVirtualAddress());
         cmd->SetComputeRootUnorderedAccessView(2, mergeScratch_->GetGPUVirtualAddress());
-        const UINT settings[]{HeaderOffset, capacity, merge ? 1u : 0u, 0u};
+        const UINT level=job.generated ? UINT(input.lod.level) : 0;
+        const UINT settings[]{HeaderOffset, capacity, merge ? 1u : 0u, level};
         cmd->SetComputeRoot32BitConstants(1, 4, settings, 0);
         cmd->SetComputeRoot32BitConstants(1, TableWords, BlockTable.data(), 4);
+        if (frequency) cmd->EndQuery(stamps_.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0);
+        if (const auto& source=job.generated) {
+            cmd->SetComputeRootShaderResourceView(3,source->buffer->GetGPUVirtualAddress()+source->offset);
+            cmd->SetComputeRootShaderResourceView(4,upload->GetGPUVirtualAddress()+sizeof(MeshHeader));
+            const auto& lod=input.lod;
+            const UINT detail[]{UINT(lod.firstY),UINT(lod.endY),UINT(lod.detailed),UINT(lod.detailed>>32)};
+            cmd->SetComputeRoot32BitConstants(1,4,detail,4+TableWords);
+            if (level) {
+                cmd->SetPipelineState(reduce_.Get());
+                const UINT groups=4u>>level;
+                cmd->Dispatch(groups,groups,groups);
+                barrier=CD3DX12_RESOURCE_BARRIER::UAV(mergeScratch_.Get());
+                cmd->ResourceBarrier(1,&barrier);
+            }
+            cmd->SetPipelineState(halo_.Get());
+            cmd->Dispatch((UINT(input.blocks.size())+255)/256,1,1);
+            barrier=CD3DX12_RESOURCE_BARRIER::UAV(level ? nullptr : output);
+            cmd->ResourceBarrier(1,&barrier);
+        }
         cmd->SetPipelineState(build_.Get());
         cmd->Dispatch(VoxelChunk::Size, 6, 1);
 
@@ -149,10 +209,16 @@ namespace Voxels {
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT |
             D3D12_RESOURCE_STATE_COPY_SOURCE);
         cmd->ResourceBarrier(1, &barrier);
+        if (frequency) {
+            cmd->EndQuery(stamps_.Get(),D3D12_QUERY_TYPE_TIMESTAMP,1);
+            cmd->ResolveQueryData(stamps_.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0,2,
+                                  job.transfer->readback.Get(),TimingOffset);
+        }
         cmd->CopyBufferRegion(job.transfer->readback.Get(), 0, output, HeaderOffset, sizeof(MeshHeader));
         // A cell can contribute at most six faces, even without greedy merging.
         // Schedule the copy now, never stall the queue to retrieve a size.
-        const auto water = std::count(input.blocks.begin(), input.blocks.end(), BlockType::Water);
+        const auto water = job.generated ? job.generated->water :
+            std::count(input.blocks.begin(), input.blocks.end(), BlockType::Water);
         job.waterLimit = std::min(capacity, static_cast<UINT>(water) * 6u);
         if (job.waterLimit)
             cmd->CopyBufferRegion(job.transfer->readback.Get(), sizeof(MeshHeader), output, 0,
@@ -160,13 +226,22 @@ namespace Voxels {
         return job;
     }
 
-    MeshHeader GpuBuild::ReadHeader(std::vector<UINT>& water) const {
+    MeshHeader GpuBuild::ReadHeader(std::vector<UINT>& water, double* meshMs) const {
         void* data = nullptr;
-        const D3D12_RANGE header{0,sizeof(MeshHeader)}, noWrite{0,0};
+        const bool timed=frequency && meshMs;
+        const D3D12_RANGE header{0,timed ? TimingOffset+2*sizeof(UINT64) : sizeof(MeshHeader)}, noWrite{0,0};
         auto* readback = transfer->readback.Get();
         ThrowIfFailed(readback->Map(0, &header, &data));
         MeshHeader result;
         std::memcpy(&result, data, sizeof(result));
+        if (timed) {
+            UINT64 ticks[2];
+            std::memcpy(ticks,static_cast<char*>(data)+TimingOffset,sizeof(ticks));
+            *meshMs+=Profiling::GpuElapsedMs(ticks[0],ticks[1],frequency);
+        } else if (meshMs) {
+            // The job may have been submitted before F10/F11 enabled queries.
+            *meshMs = std::numeric_limits<double>::quiet_NaN();
+        }
         const UINT count = result.draw[0].InstanceCount;
         readback->Unmap(0, &noWrite);
         const UINT64 total = UINT64(count) + result.draw[1].InstanceCount + result.draw[2].InstanceCount;

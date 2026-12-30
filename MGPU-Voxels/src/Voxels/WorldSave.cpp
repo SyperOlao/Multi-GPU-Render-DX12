@@ -13,7 +13,7 @@ namespace Voxels {
     namespace fs = std::filesystem;
     namespace {
         using Changes = TerrainStream::Changes;
-        constexpr unsigned Format = 2;
+        constexpr unsigned SnowFormat = 3;
         constexpr std::size_t MaxBytes = 64*1024*1024, MaxChanges = 1024*1024;
         constexpr int N = VoxelChunk::Size;
 
@@ -71,7 +71,7 @@ namespace Voxels {
                 const auto bits=Word();
                 float value;
                 std::memcpy(&value,&bits,sizeof(value));
-                Require(std::isfinite(value),"Invalid camera position.");
+                Require(std::isfinite(value),"Invalid floating-point value in save.");
                 return value;
             }
             std::string Text() {
@@ -88,6 +88,7 @@ namespace Voxels {
             WorldConfig config;
             SavedCamera camera;
             Changes edits;
+            SnowState snow;
         };
 
         std::string Encode(Snapshot& state) {
@@ -98,13 +99,15 @@ namespace Voxels {
             const auto& cam=state.camera;
             Writer out;
             out.data="MGVW";
-            // Keep the original format for worlds without fractional levels.
+            // Write the oldest format that represents the current world.
             const bool partial = std::any_of(state.edits.begin(),state.edits.end(),[](const auto& chunk) {
                 return std::any_of(chunk.second.begin(),chunk.second.end(),[](const auto& cell) {
                     return cell.second.waterLevel!=0;
                 });
             });
-            out.Word(partial ? Format : 1);
+            const auto& snow=state.snow;
+            const bool covered=snow.depth!=0 || !snow.local.empty();
+            out.Word(covered ? SnowFormat : partial ? 2 : 1);
             out.Text(WorldSave::Id(config));
             out.Word(config.slot);
             out.Word(w.seed);
@@ -146,6 +149,15 @@ namespace Voxels {
                 for (const auto& [index,delta] : cells)
                     out.Word(unsigned(index)|(unsigned(delta.type)<<16)|(unsigned(delta.waterLevel)<<24));
             }
+            if (covered) {
+                Require(snow.local.size()<=MaxChanges,"World exceeds snow column limit.");
+                out.Float(snow.depth);
+                out.Word(static_cast<unsigned>(snow.local.size()));
+                for (const auto& [xz,depth] : snow.local) {
+                    out.Word(xz.first); out.Word(xz.second);
+                    out.Float(depth);
+                }
+            }
             return std::move(out.data);
         }
 
@@ -153,7 +165,7 @@ namespace Voxels {
             Require(data.substr(0,4)=="MGVW","Unknown save signature.");
             Reader in{data.substr(4)};
             const unsigned format=in.Word();
-            Require(format==1 || format==Format,"Unsupported save format. Original file preserved.");
+            Require(format>=1 && format<=SnowFormat,"Unsupported save format. Original file preserved.");
             Require(in.Text()==id,"World ID does not match its directory.");
             Snapshot result;
             auto& config=result.config;
@@ -208,6 +220,22 @@ namespace Voxels {
                             "Saved edit is outside editable terrain.");
                     Require(cells.emplace(index,TerrainStream::Change{BlockType(material),{},false,level}).second,
                             "Duplicate saved block.");
+                }
+            }
+            if (format==SnowFormat) {
+                auto& snow=result.snow;
+                snow.depth=in.Float();
+                Require(snow.depth>0 && snow.depth<=Weather::MaxSnowDepth,"Invalid snow depth.");
+                const auto n=in.Word();
+                Require(n<=MaxChanges && in.bytes.size()==12ull*n,"Invalid snow column count.");
+                for (unsigned i=0;i<n;++i) {
+                    const std::pair<int,int> xz{in.Int(),in.Int()};
+                    constexpr int limit=(INT_MAX/N-2)*N;
+                    Require(xz.first>=-limit && xz.first<limit+N && xz.second>=-limit && xz.second<limit+N,
+                            "Invalid snow column coordinates.");
+                    const float depth=in.Float();
+                    Require(depth>=0 && depth<snow.depth,"Invalid local snow depth.");
+                    Require(snow.local.emplace(xz,depth).second,"Duplicate snow column.");
                 }
             }
             Require(in.bytes.empty(),"Unexpected data after save.");
@@ -325,6 +353,7 @@ namespace Voxels {
         initial_=loaded.config;
         camera_=loaded.camera;
         loaded_=std::move(loaded.edits);
+        snow_=std::move(loaded.snow);
         token_=Checksum(data);
     }
 
@@ -341,12 +370,13 @@ namespace Voxels {
         } catch (const std::exception& e) { error_=e.what(); }
     }
 
-    void WorldSave::Update(const TerrainStream& terrain,const SavedCamera& camera,
+    void WorldSave::Update(const TerrainStream& terrain,const SavedCamera& camera,const SnowState& snow,
                            bool force,Clock::time_point now) {
         if (Busy() && writer_.wait_for(Clock::duration::zero())==std::future_status::ready) Finish();
-        if (terrain.Revision()!=observed_ || !camera_ || !(*camera_==camera)) {
+        if (terrain.Revision()!=observed_ || snow.revision!=observedSnow_ || !camera_ || !(*camera_==camera)) {
             ++revision_;
             observed_=terrain.Revision();
+            observedSnow_=snow.revision;
             camera_=camera;
         }
         const bool unloaded=evictions_!=terrain.Evictions();
@@ -362,7 +392,7 @@ namespace Voxels {
             Require(terrain.Config().SaveKey()==initial_.SaveKey(),"Refusing to mix different worlds.");
             submitted_=revision_;
             submittedTerrain_=observed_;
-            Snapshot copy{terrain.Config(),camera,terrain.Edits()};
+            Snapshot copy{terrain.Config(),camera,terrain.Edits(),snow};
             writer_=std::async(std::launch::async,
                 [root=root_,id=id_,token=token_,copy=std::move(copy)]() mutable {
                     Result result{token,{}};
@@ -373,9 +403,9 @@ namespace Voxels {
         } catch (const std::exception& e) { error_=e.what(); }
     }
 
-    bool WorldSave::Flush(const TerrainStream& terrain,const SavedCamera& camera) {
+    bool WorldSave::Flush(const TerrainStream& terrain,const SavedCamera& camera,const SnowState& snow) {
         Finish();
-        Update(terrain,camera,true);
+        Update(terrain,camera,snow,true);
         Finish();
         return !Dirty() && error_.empty();
     }

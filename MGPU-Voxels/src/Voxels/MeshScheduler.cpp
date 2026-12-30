@@ -72,9 +72,10 @@ namespace Voxels {
             const auto start = std::chrono::steady_clock::now();
             Result result{job.ticket};
             try {
+                if (job.lod.level) job.center=job.lod.Reduce(job.center);
                 const auto& s = job.sides;
                 const ChunkNeighbors snapshot{job.center, &s[0], &s[1], &s[2], &s[3], &s[4], &s[5]};
-                result.mesh = job.mode == Common::MeshingMode::Greedy
+                result.mesh = job.lod.level || job.mode == Common::MeshingMode::Greedy
                     ? VoxelMesher::BuildBinaryGreedy(snapshot) : VoxelMesher::BuildCulling(snapshot);
             } catch (...) {
                 result.error = std::current_exception();
@@ -132,7 +133,7 @@ namespace Voxels {
             const auto c = world.NextDirty();
             if (!c) break;
             const auto n = world.Neighbors(*c);
-            Job job{world.Version(*c), mode, n.center};
+            Job job{world.Version(*c), mode, world.Chunks().at(*c).lod, n.center};
             const VoxelChunk* sides[]{n.minusX, n.plusX, n.minusY, n.plusY, n.minusZ, n.plusZ};
             for (int i = 0; i < 6; ++i)
                 if (sides[i]) job.sides[i] = *sides[i];

@@ -11,9 +11,100 @@ cbuffer Settings : register(b0)
     uint header;
     uint capacity;
     uint mergeFaces;
-    uint padding;
+    uint lodLevel;
     uint4 blockTable[(VOXEL_MATERIALS + 4) / 4];
+    int firstY, endY;
+    uint2 detailMask;
 };
+
+ByteAddressBuffer generated : register(t0);
+ByteAddressBuffer sides : register(t1);
+
+uint Center(uint3 p)
+{
+    uint at=(p.x*16+p.y)*16+p.z;
+    return (generated.Load(at&~3u)>>((at&3)*8))&255;
+}
+
+uint CoarseAddress(uint3 p) { return 4*((p.x*8+p.y)*8+p.z); }
+
+// Same voting and preservation rules as ChunkLod::Reduce. The merge
+// scratch is free until Build. One writer owns each 2^3 or 4^3 cell.
+[numthreads(4,4,4)]
+void ReduceLod(uint3 tid : SV_DispatchThreadID)
+{
+    uint step=1u<<lodLevel;
+    uint3 base=tid*step;
+    uint bit=(base.x/4)*16+(base.y/4)*4+base.z/4;
+    bool preserve=int(base.y)<firstY || int(base.y+step)>endY ||
+                  (detailMask[bit>>5] & (1u<<(bit&31)))!=0;
+    uint tops[VOXEL_MATERIALS+1];
+    [unroll] for (uint t=0; t<=Materials; ++t) tops[t]=0;
+    uint occupied=0;
+    [loop] for (uint x=0; x<step; ++x)
+        [loop] for (uint z=0; z<step; ++z)
+        {
+            uint top=0;
+            [loop] for (uint y=0; y<step; ++y)
+            {
+                uint id=Center(base+uint3(x,y,z));
+                if (id==9 || id==6) preserve=true;
+                if (id) { top=id; ++occupied; }
+            }
+            if (base.y+step<16)
+                if (Center(base+uint3(x,step,z))==6) preserve=true;
+            ++tops[top];
+        }
+    uint winner=1;
+    [unroll] for (uint id=2; id<=Materials; ++id)
+        if (tops[id]>tops[winner]) winner=id;
+    uint coarse=2*occupied<step*step*step ? 0 : winner;
+    scratch.Store(CoarseAddress(tid),preserve ? 256 : coarse);
+}
+
+uint RenderBlock(uint3 p)
+{
+    uint id=Center(p);
+    [branch] if (lodLevel && all(p>0) && all(p<15))
+    {
+        uint coarse=scratch.Load(CoarseAddress(p>>lodLevel));
+        if (coarse!=256 && coarse!=id)
+        {
+            bool wet=Center(p+uint3(1,0,0))==9 || Center(p-uint3(1,0,0))==9 ||
+                     Center(p+uint3(0,1,0))==9 || Center(p-uint3(0,1,0))==9 ||
+                     Center(p+uint3(0,0,1))==9 || Center(p-uint3(0,0,1))==9;
+            if (!wet) id=coarse;
+        }
+    }
+    return id;
+}
+
+uint PaddedBlock(uint index)
+{
+    int3 p=int3(index/324,(index/18)%18,index%18)-1;
+    bool3 border=(p<0) | (p>=16);
+    int edges=int(border.x)+int(border.y)+int(border.z);
+    uint id=0;
+    [branch] if (edges==0) id=RenderBlock(uint3(p));
+    else if (edges==1)
+    {
+        int face=border.x ? (p.x<0 ? 0 : 1) : border.y ? (p.y<0 ? 2 : 3) : (p.z<0 ? 4 : 5);
+        int2 uv=border.x ? p.yz : border.y ? p.xz : p.xy;
+        uint at=(face*16+uv.x)*16+uv.y;
+        id=(sides.Load(at & ~3u)>>((at&3)*8))&255;
+    }
+    return id;
+}
+
+[numthreads(64,1,1)]
+void PackHalo(uint3 tid : SV_DispatchThreadID)
+{
+    uint at=tid.x*4;
+    if (at>=18*18*18) return;
+    uint word=0;
+    [loop] for (uint i=0; i<4; ++i) word|=PaddedBlock(at+i)<<(i*8);
+    mesh.Store(header+64+at,word);
+}
 
 uint Info(uint id)
 {

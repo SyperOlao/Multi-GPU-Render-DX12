@@ -1,23 +1,29 @@
-//
-// Created by SyperOlao on 15.12.2026.
-//
 #pragma once
-#ifndef MGPU_VOXELS_VOXELCAMERACONTROLLER_H
-#define MGPU_VOXELS_VOXELCAMERACONTROLLER_H
 #include "Component.h"
+#include <optional>
 
-class VoxelCameraController: public Component {
-private:
-    float moveSpeed = 15.0f;
-    float mouseSensitivity = 100.0f;
+class Transform;
+class KeyboardDevice;
+class Mousepad;
 
-    static constexpr float minSpeed = 0.1f;
-    static constexpr float maxSpeed = 500.0f;
-    static constexpr float scrollMultiplier = 1.25f;
-    static constexpr float shiftMultiplier = 10.0f;
+// Keep absolute pointer history local to a single right-button drag.
+class VoxelLookInput {
 public:
-    void Update() override;
+    void Reset() { last_.reset(); }
+    void Push(Mousepad& mouse, const RAWINPUT& input);
+
+private:
+    struct Position { HANDLE device; int x, y; };
+    std::optional<Position> last_;
 };
 
+class VoxelCameraController : public Component {
+public:
+    void Update() override;
+    void ApplyInput(Transform& tr, KeyboardDevice& keyboard, Mousepad& mouse, float seconds);
+    static DirectX::SimpleMath::Vector3 Upright(DirectX::SimpleMath::Vector3 angles);
 
-#endif //MGPU_VOXELS_VOXELCAMERACONTROLLER_H
+private:
+    float moveSpeed_ = 15.f;
+    float speed_ = 0.f;
+};

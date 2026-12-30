@@ -101,6 +101,9 @@ namespace Voxels {
             SetBlock(x, y, z, solid ? BlockType::Grass : BlockType::Air);
         }
         bool Empty() const { return counts_[0] == Volume; }
+        bool FullyOpaque() const {
+            return !counts_[0] && !counts_[static_cast<unsigned>(BlockType::Leaves)] && !HasWater();
+        }
         bool HasWater() const { return counts_[static_cast<unsigned>(BlockType::Water)] != 0; }
         std::size_t IndexBytes() const { return indices_.Bytes(); }
 

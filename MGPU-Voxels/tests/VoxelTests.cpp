@@ -1,5 +1,10 @@
 #include "Voxels/VoxelMesher.h"
 #include "Surface.h"
+#include "Controllers/Camera/VoxelCameraController.h"
+#include "KeyboardDevice.h"
+#include "Mousepad.h"
+#include "Transform.h"
+#include "GameObject.h"
 #include "Voxels/MeshScheduler.h"
 #include "Voxels/TerrainStream.h"
 #include "App/VoxelOptions.h"
@@ -19,7 +24,7 @@
 #include <stdexcept>
 #include <string_view>
 
-namespace VoxelTest { void TestSaves(); }
+namespace VoxelTest { void TestSaves(); void TestLod(); }
 
 namespace {
     using namespace Voxels;
@@ -325,6 +330,94 @@ namespace {
         for (const auto& pair : world.Chunks()) compare(world.Neighbors(pair.first));
     }
 
+    void TestCamera() {
+        VoxelCameraController controls;
+        VoxelLookInput look;
+        Mousepad mouse;
+        KeyboardDevice keys;
+        GameObject camera("MainCamera");
+        auto& tr=*camera.GetTransform();
+        const auto packet=[&](int x,int y,bool absolute=false) {
+            RAWINPUT raw{};
+            raw.header.dwType=RIM_TYPEMOUSE;
+            raw.data.mouse.usFlags=absolute ? MOUSE_MOVE_ABSOLUTE : MOUSE_MOVE_RELATIVE;
+            raw.data.mouse.lLastX=x;
+            raw.data.mouse.lLastY=y;
+            look.Push(mouse,raw);
+        };
+        const auto tick=[&](float dt) { controls.ApplyInput(tr,keys,mouse,dt); };
+        const auto reset=[&] {
+            tr.SetEulerRotate({0,0,0});
+            tr.SetPosition(Vector3::Zero);
+            tr.Update();
+        };
+        for (const float dt : {1.f/240,1.f/60,1.f/30,1.f/20,.3f}) {
+            reset();
+            packet(0,-100);
+            mouse.OnRightPressed(0,0);
+            for (int i=0;i<10;++i) packet(10,5);
+            mouse.OnRightReleased(0,0);
+            packet(-50,50);
+            tick(dt);
+            const auto view=tr.GetEulerAngels();
+            Check(std::abs(view.x+4.5f)<.001f && std::abs(view.y-9.f)<.001f,
+                  "Mouse response depended on frame duration or final button state");
+            Check(tr.GetForwardVector().y<-.07f,"View used the previous frame's orientation");
+            tick(dt);
+            Check(tr.GetEulerAngels()==view,"Camera rotated without input");
+        }
+
+        reset();
+        mouse.OnRightPressed(0,0);
+        packet(30000,45000,true);
+        tick(.016f);
+        Check(tr.GetEulerAngels()==Vector3::Zero,"First absolute mouse event rotated camera");
+        packet(30000,46000,true);
+        tick(.016f);
+        Check(tr.GetEulerAngels().x<0 && tr.GetEulerAngels().x>-12,"Absolute motion was not converted to a delta");
+        look.Reset();
+        packet(1000,1000,true);
+        packet(0,32767);
+        const auto before=tr.GetEulerAngels();
+        tick(.016f);
+        Check(tr.GetEulerAngels()==before,"Recapture or a discontinuity moved camera");
+
+        reset();
+        for (int i=0;i<100;++i) { packet(200,-150); tick(.016f); }
+        Check(tr.GetEulerAngels().x==89 && std::abs(tr.GetEulerAngels().y)<=180 &&
+              tr.GetUpVector().y>0,"Camera flipped over the pole");
+        packet(0,10);
+        tick(.016f);
+        Check(tr.GetEulerAngels().x<89,"Blocked input accumulated beyond the pitch stop");
+        const auto restored=VoxelCameraController::Upright({-460,725,0});
+        Check(restored.x==-80 && restored.y==-175 && restored.z==0,"Inverted save was not leveled");
+
+        keys.OnKeyPressed(VK_SPACE);
+        tick(.016f);
+        const auto up=tr.GetWorldPosition();
+        Check(up.y>0 && up.x==0 && up.z==0,"Vertical flight followed camera tilt");
+        keys.OnKeyReleased(VK_SPACE);
+        tick(.25f);
+        Check(tr.GetWorldPosition()==up,"Camera drifted after key release");
+
+        const auto fly=[&](int frames,bool diagonal) {
+            reset();
+            keys.OnKeyPressed('W');
+            if (diagonal) keys.OnKeyPressed('D');
+            for (int i=0;i<frames;++i) tick(1.f/frames);
+            keys=KeyboardDevice{};
+            tick(.01f);
+            return tr.GetWorldPosition().Length();
+        };
+        const float at30=fly(30,false), at240=fly(240,true);
+        Check(at30>14 && at30<15 && std::abs(at30-at240)<.001f,"Flight speed depends on FPS or diagonal");
+        reset();
+        keys.OnKeyPressed('W');
+        keys.OnKeyPressed(VK_SHIFT);
+        tick(.5f);
+        Check(tr.GetWorldPosition().Length()<3.01f,"Hitch teleported camera");
+    }
+
     void TestVisibility() {
         const auto config=Common::VoxelOptions::Parse("--seed 17").config;
         const auto sky=Common::StreamingCenter({-3,40,9},config);
@@ -520,7 +613,7 @@ namespace {
             next.view.radiusY = y;
             stream.UpdateView(next);
             stream.Follow(world,center);
-            Check(world.Chunks().size() == ViewSettings::WindowSize(xz,y) &&
+            Check(world.Chunks().size() == ViewSettings::WindowSize(stream.Plan().radius,y) &&
                   world.Version(center).generation == generation, "Distance change rebuilt the center or missed a layer");
         };
         resize(0,0);
@@ -528,8 +621,9 @@ namespace {
         Check(world.Chunks().size() == 1445, "Large window was clipped");
         FinishGeneration(stream,world);
         resize(128,4);
-        Check(world.Chunks().size() == 594441 && world.Bounds() == ChunkWindow{{-128,-4,-128},{128,4,128}},
-              "Maximum distance was clipped");
+        Check(stream.Window(center)==ChunkWindow{{-128,-4,-128},{128,4,128}} &&
+              stream.Plan().radius<128 && !stream.Plan().prefetch && stream.Plan().reserve.Fits(stream.Budget().limit),
+              "Memory cap did not protect the maximum requested window");
         // The extra prefetch ring and the exclusive end must fit in signed cell coordinates.
         const auto edgeCamera = Common::CameraChunk(Vector3::Zero, {INT_MIN,0,INT_MAX});
         const auto outer = stream.Window(edgeCamera, 1);
@@ -581,6 +675,12 @@ namespace {
         for (auto args : {"--seed", "--seed -1", "--seed 4294967296", "--seed 0x11",
                           "--seed 17a", "--seed 1 --seed 2", "--benchmark --seed 17", "--stage6 --seed 0"})
             invalid([&] { VoxelOptions::Parse(args); });
+        invalid([&] { VoxelOptions::Parse("--generator"); });
+        invalid([&] { VoxelOptions::Parse("--generator invalid"); });
+        const auto mixed = VoxelOptions::Parse("--generator gpu --cpu --culling");
+        Check(!mixed.gpu && mixed.gpuGeneration && mixed.mode==Common::MeshingMode::Culling &&
+              !VoxelOptions::Parse("--gpu --generator cpu").gpuGeneration &&
+              !VoxelOptions::Parse("--stage6").gpuGeneration, "Independent generator selection");
         Check(VoxelOptions::Parse("--seed 4294967295").config.world.seed == UINT32_MAX, "Seed truncated");
         Check(VoxelOptions::Parse("--seed 0").config.world.seed == 0, "Zero seed lost");
         Check(!VoxelOptions::Parse("--seed random").config.stage6, "Random seed selected legacy mode");
@@ -1181,7 +1281,7 @@ namespace {
             WaterQuad quad{{16,0,z},word};
             draws.push_back({quad,quad.Center().z});
         }
-        std::sort(draws.begin(),draws.end());
+        SortWater(draws);
         Check(draws.front().depth==17.5f && draws.back().depth==-15.5f, "Water depth sorting");
         for (unsigned i=1;i<draws.size();++i)
             Check(draws[i-1].depth>=draws[i].depth, "Water surfaces out of order");
@@ -1267,6 +1367,21 @@ namespace {
         }
         const auto hit = TraceMotion(slope,{},{0,3,3},{0,-2,0});
         Check(hit && std::abs(hit->fraction-.4375f)<.0001f,"Sloped surface height ignored");
+
+        // The fast path must sample the same corners as collisions, including
+        // diagonal chunks and a water column in the next vertical layer.
+        VoxelWorld seam{{-1,0,-1},{1,1,1}};
+        for (int x=-1;x<=16;++x) for (int z=-1;z<=16;++z) {
+            seam.SetBlock({x,15,z},Type::Water,1+((x+1)*11+(z+1)*17)%full);
+            if ((x+z)%13==0) seam.SetBlock({x,16,z},Type::Water);
+        }
+        for (int x=0;x<16;++x) for (int z=0;z<16;++z) {
+            const unsigned word=x|(z<<4)|(15<<8)|(3<<20);
+            const auto faces=ShapeWater(seam,{0,0,0},{word});
+            const unsigned expected=seam.WaterDrop({x,15,z}) | (seam.WaterDrop({x,15,z+1})<<8) |
+                (seam.WaterDrop({x+1,15,z+1})<<16) | (seam.WaterDrop({x+1,15,z})<<24);
+            Check(faces.size()==1 && faces.front().drops==expected,"Surface disagrees with collision height");
+        }
 
         // A closed window edge is not a drain. Continue after a cold load.
         const auto empty = [](ChunkCoord,const WorldSettings&,auto&) { return VoxelChunk::Cells{}; };
@@ -1358,6 +1473,114 @@ namespace {
             return std::count_if(fx.Sprites().begin(),fx.Sprites().end(),
                 [&](const WeatherSprite& s){return s.data.kind==float(k);});
         };
+        // A newly selected mode should be visible at eye level, even before
+        // snow from the top of the emitter could reach the camera.
+        Weather sky;
+        auto weather = config.weather;
+        weather.waterfalls=true;
+        sky.Configure(weather);
+        sky.Publish(world,stream);
+        for (auto mode : {Sky::Rain,Sky::Snow}) {
+            weather.mode=mode;
+            sky.Configure(weather);
+            run(sky,6,eye);
+            const auto kind = mode==Sky::Snow ? Kind::Snow : Kind::Rain;
+            const auto& sprites=sky.Sprites();
+            const auto it=std::find_if(sprites.begin(),sprites.end(),[&](const WeatherSprite& s) {
+                return s.data.kind==float(kind) && std::abs(s.center.y-eye.y)<1;
+            });
+            Check(it!=sprites.end() && !count(sky,kind==Kind::Rain ? Kind::Snow : Kind::Rain),
+                  "Missing or stale precipitation on mode switch");
+            const auto index=it-sprites.begin();
+            const Vec mid=it->center+it->data.along*float(Weather::Step*.5);
+            const auto ticks=sky.Ticks();
+            sky.Update(Weather::Step*.5,eye,{});
+            Check(sky.Ticks()==ticks && (sky.Sprites().at(index).center-mid).Length()<.0001f,
+                  "Precipitation did not move between simulation ticks");
+            sky.Update(Weather::Step*.5,eye,{});
+            Check(sky.Ticks()==ticks+1,"Two half steps must advance exactly one weather tick");
+        }
+        weather.mode=Sky::Clear;
+        sky.Configure(weather);
+        run(sky,1,eye);
+        Check(sky.Overcast()==0 && sky.Sprites().empty(),"Clear sky retained precipitation");
+
+        // Surface snow is separate from the material, including permanent
+        // snow blocks. Only the uppermost dry surface collects a layer.
+        {
+            VoxelWorld yard{{0,0,0},{1,1,0}};
+            yard.SetBlock({15,7,8},Type::Grass);
+            yard.SetBlock({15,12,8},Type::Wood);
+            yard.SetBlock({16,7,8},Type::Snow);
+            yard.SetBlock({17,7,8},Type::Water);
+            Weather powder;
+            auto storm = config.weather;
+            storm.mode=Sky::Snow;
+            storm.intensity=100;
+            powder.Configure(storm);
+            powder.Publish(yard,stream);
+            run(powder,60,eye);
+            const auto& layer=powder.SnowCover();
+            Check(layer.size()==2 && layer[0].base==Vec{15,12.5f,8} &&
+                  layer[1].base==Vec{16,7.5f,8},"Snow below roof, over water or in air");
+            const auto first=layer[0].depth;
+            run(powder,60,eye);
+            Check(layer.size()==2 && first>0 && layer[0].depth>first,"Snow did not accumulate");
+            run(powder,510,eye);
+            Check(layer.size()==2 && layer[0].depth==Weather::MaxSnowDepth,"Unbounded snow");
+
+            storm.mode=Sky::Clear;
+            powder.Configure(storm);
+            powder.Publish(yard,stream);
+            run(powder,30,eye);
+            Check(layer.size()==2 && layer[0].depth==Weather::MaxSnowDepth,"Clear skies lost snow");
+            yard.SetBlock({15,12,8},Type::Air);
+            powder.Publish(yard,stream,{{15,12,8}});
+            powder.Update(0,eye-Vec{16,0,0},{16,0,0});
+            Check(layer.size()==1 && layer[0].base==Vec{0,7.5f,8},"Floating or transferred snow after edit");
+
+            // A new chunk has seen the same storm. Keep the exposed grass
+            // clean when an overlapping chunk changes its local coordinates.
+            yard.Resize({-1,0,0},{1,1,0});
+            yard.SetBlock({-1,8,8},Type::Stone);
+            powder.Publish(yard,stream,{},true);
+            powder.Update(0,eye,{});
+            Check(layer.size()==2 && layer[0].base==Vec{-1,8.5f,8} &&
+                  layer[0].depth==Weather::MaxSnowDepth && layer[1].base==Vec{16,7.5f,8},
+                  "Snow changed across a streaming boundary");
+            yard.Resize({0,0,0},{1,1,0});
+            powder.Publish(yard,stream,{},true);
+
+            storm.mode=Sky::Rain;
+            storm.intensity=0;
+            powder.Configure(storm);
+            run(powder,30,eye);
+            Check(layer.size()==1 && layer[0].depth==Weather::MaxSnowDepth,"Dry weather melted snow");
+            storm.intensity=100;
+            powder.Configure(storm);
+            powder.Publish(yard,stream);
+            run(powder,90,eye);
+            Check(layer.size()==1 && layer[0].depth>0 && layer[0].depth<Weather::MaxSnowDepth,
+                  "Rain must melt snow gradually");
+            run(powder,240,eye);
+            Check(layer.empty() && yard.GetBlock({16,7,8})==Type::Snow &&
+                  yard.GetBlock({15,7,8})==Type::Grass && yard.GetBlock({17,7,8})==Type::Water,
+                  "Rain changed base blocks or left residual snow");
+        }
+
+        // Travel faster than a flake can fall through the original volume.
+        VoxelWorld corridor{{0,0,0},{7,1,2}};
+        weather.mode=Sky::Snow;
+        weather.windSpeed=0;
+        weather.waterfalls=false;
+        Weather flight;
+        flight.Configure(weather);
+        flight.Publish(corridor,stream);
+        for (int i=0;i<120;++i) run(flight,1,{24+i*.5f,12,24});
+        Check(std::any_of(flight.Sprites().begin(),flight.Sprites().end(),[](const WeatherSprite& s) {
+            return s.data.kind==float(Kind::Snow) && s.center.x>84 && std::abs(s.center.y-12)<1;
+        }),"Camera outran the snow");
+
         Weather rain, twin;
         auto settings = config.weather;
         settings.windSpeed = 0;
@@ -1427,6 +1650,12 @@ namespace {
               fall.Falls()[0].impact.x==16 && count(fall,Kind::Stream)>16 &&
               count(fall,Kind::Foam)==1 && count(fall,Kind::Ring)==1, "Missing waterfall or foam");
         const auto tall = count(fall,Kind::Spray);
+        const auto beforeHitch=fall.Ticks();
+        fall.Update(.402,eye,{});
+        Check(fall.Ticks()-beforeHitch==2 && count(fall,Kind::Stream)>16 && count(fall,Kind::Spray)>0,
+              "Weather hitch caused runaway catch-up or lost the waterfall");
+        fall.Update(0,eye,{});
+        Check(fall.Ticks()==beforeHitch+2,"Weather carried a hitch into later frames");
         const Cell spring{15,23,8}, landing{16,8,8};
         world.SetBlock(landing,Type::Water,VoxelWorld::FullWater/2);
         fall.Publish(world,stream,{landing});
@@ -1550,7 +1779,8 @@ namespace {
             stream.Follow(world,center);
             Check(stream.Pending() == 125 && stream.ActivePending() == 27 && !world.NextDirty(),
                   "Pending terrain reached the mesher");
-            Check(!stream.Pump(world,true).started && !stream.InFlight(), "Started under upload pressure");
+            const auto blocked = stream.Pump(world,true);
+            Check(blocked.paused && !blocked.started && !stream.InFlight(), "Upload pressure did not pause pending work");
             Check(stream.Pump(world).started == TerrainStream::StartsPerFrame, "Missing generation work");
             Check(first.wait_for(2s) == std::future_status::ready && first.get() == center, "Camera chunk priority");
             const auto prior = world.Version(center);
@@ -1586,6 +1816,7 @@ namespace {
                   stream.Sample(world,edit).status == CellStatus::Pending, "Frame stalled or read a placeholder");
             release.set_value();
             const auto stale = FinishGeneration(stream,world,true);
+            Check(!stream.Pump(world,true).paused, "Empty generation queue reported as paused");
             Check(stale == 1 && stream.Idle() && !stream.ActivePending() && stream.Cached() == 98,
                   "Late generation accepted or work stranded");
             Check(visits.size() == 126 && visits[1] == center, "Edited chunk priority or duplicate build");
@@ -1758,6 +1989,7 @@ int main(int argc, char** argv) {
         else if (suite == "Meshing") TestMeshing();
         else if (suite == "Binary") TestBinary();
         else if (suite == "Visibility") TestVisibility();
+        else if (suite == "Camera") TestCamera();
         else if (suite == "Streaming") TestStreaming();
         else if (suite == "Streaming3D") TestStreaming3D();
         else if (suite == "Settings") TestSettings();
@@ -1769,6 +2001,7 @@ int main(int argc, char** argv) {
         else if (suite == "Water") TestWater();
         else if (suite == "WaterFlow") TestWaterFlow();
         else if (suite == "Weather") TestWeather();
+        else if (suite == "Lod") TestLod();
         else if (suite == "Saves") TestSaves();
         else if (suite == "MeshBenchmark") { MeshBenchmark(); return 0; }
         else if (suite == "Benchmark") Benchmark();

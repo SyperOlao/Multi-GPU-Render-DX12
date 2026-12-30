@@ -50,26 +50,12 @@ namespace Voxels::TerrainFeatures {
                             Put(x+dx,y,z+dz,BlockType::Leaves);
             }
 
-            void Plant(int x, int z, const SurfaceColumn& ground, std::uint32_t bits) {
-                const auto& w = tile.world;
-                if (ground.y <= w.seaLevel || ground.slope > 80 ||
-                    (ground.top != BlockType::Grass && ground.top != BlockType::Snow)) return;
-
-                const int roll = static_cast<int>(bits%100);
-                const bool forest = ground.biome == Biome::Forest;
-                const bool mountain = ground.biome == Biome::SnowyMountains;
-                const int treeChance = forest ? 72 : mountain ? 23 : 10;
-                if (ground.biome == Biome::Desert || roll >= treeChance+(mountain ? 0 : 17)) return;
-
-                const int y = ground.y-base.y;
-                const bool bush = roll >= treeChance;
-                const bool pine = mountain || (forest && (bits & 0x100u));
-                const int trunk = bush ? 0 : (pine ? 6 : 4) + static_cast<int>((bits>>9)%3);
+            void Plant(const PlantSite& site) {
+                const auto [x,y,z,trunk,pine,extra] = site;
                 const int height = trunk+2;
-                if (ground.y+height > w.maxY || y+height < 0 || y+1 >= Side) return;
                 for (int h=1; h<=trunk; ++h) Put(x,y+h,z,BlockType::Wood);
-                if (bush) {
-                    Crown(x,y+1,z,1,(bits>>12)&1);
+                if (!trunk) {
+                    Crown(x,y+1,z,1,extra);
                     Put(x,y+2,z,BlockType::Leaves);
                 } else if (pine) {
                     // Whorls narrow from the lower branches to the leader.
@@ -78,7 +64,7 @@ namespace Voxels::TerrainFeatures {
                     for (const int radius : radii) Crown(x,y+h++,z,radius,0);
                     Put(x,y+height,z,BlockType::Leaves);
                 } else {
-                    const int radius = 2+((bits>>12)&1);
+                    const int radius = 2+extra;
                     Crown(x,y+trunk-1,z,radius-1,1);
                     Crown(x,y+trunk,z,radius,1);
                     Crown(x,y+trunk+1,z,radius-1,1);
@@ -127,13 +113,31 @@ namespace Voxels::TerrainFeatures {
                 }
     }
 
-    void PlacePlants(Cell base, const SurfaceTile& tile, VoxelChunk::Cells& cells) {
+    std::vector<PlantSite> PlantSites(Cell base, const SurfaceTile& tile) {
+        std::vector<PlantSite> sites;
         const auto& w = tile.world;
         if (base.y+Side-1 <= w.seaLevel || base.y > std::min(w.maxY,w.seaLevel+w.amplitude+MaxPlantHeight))
-            return;
+            return sites;
         const auto xs = Regions(base.x,PlantSpan,MaxRadius);
         const auto zs = Regions(base.z,PlantSpan,MaxRadius);
-        PlantWriter writer{base,tile,cells};
+        const auto add = [&](int x, int z, const SurfaceColumn& ground, std::uint32_t bits) {
+            if (ground.y <= w.seaLevel || ground.slope > 80 ||
+                (ground.top != BlockType::Grass && ground.top != BlockType::Snow)) return;
+
+            const int roll = static_cast<int>(bits%100);
+            const bool forest = ground.biome == Biome::Forest;
+            const bool mountain = ground.biome == Biome::SnowyMountains;
+            const int treeChance = forest ? 72 : mountain ? 23 : 10;
+            if (ground.biome == Biome::Desert || roll >= treeChance+(mountain ? 0 : 17)) return;
+
+            const int y = ground.y-base.y;
+            const bool bush = roll >= treeChance;
+            const bool pine = mountain || (forest && (bits & 0x100u));
+            const int trunk = bush ? 0 : (pine ? 6 : 4) + static_cast<int>((bits>>9)%3);
+            const int height = trunk+2;
+            if (ground.y+height > w.maxY || y+height < 0 || y+1 >= Side) return;
+            sites.push_back({x,y,z,trunk,pine,int((bits>>12)&1)});
+        };
         for (int rx=xs.first; rx<=xs.last; ++rx)
             for (int rz=zs.first; rz<=zs.last; ++rz) {
                 const auto bits = w.Sample(NoiseDomain::Plants,rx,0,rz);
@@ -142,12 +146,18 @@ namespace Voxels::TerrainFeatures {
                 const int z = Offset(rz,PlantSpan,base.z)+1+int((bits>>2)&3);
                 if (x < -MaxRadius || x >= Side+MaxRadius || z < -MaxRadius || z >= Side+MaxRadius) continue;
                 if (Inside(x) && Inside(z)) {
-                    writer.Plant(x,z,tile.At(x,z),bits>>4);
+                    add(x,z,tile.At(x,z),bits>>4);
                 } else {
                     const auto wx = std::int64_t(base.x)+x, wz = std::int64_t(base.z)+z;
                     if (wx < INT_MIN || wx > INT_MAX || wz < INT_MIN || wz > INT_MAX) continue;
-                    writer.Plant(x,z,VoxelTerrain::Column(int(wx),int(wz),w),bits>>4);
+                    add(x,z,VoxelTerrain::Column(int(wx),int(wz),w),bits>>4);
                 }
             }
+        return sites;
+    }
+
+    void PlacePlants(Cell base, const SurfaceTile& tile, VoxelChunk::Cells& cells) {
+        PlantWriter writer{base,tile,cells};
+        for (const auto& site : PlantSites(base,tile)) writer.Plant(site);
     }
 }

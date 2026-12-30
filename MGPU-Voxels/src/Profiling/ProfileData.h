@@ -6,10 +6,16 @@
 #include <optional>
 
 namespace Profiling {
-    constexpr unsigned PassCount = static_cast<unsigned>(Pass::Count);
-    using Timestamps = std::array<std::uint64_t, PassCount + 1>;
+    constexpr unsigned Index(Pass pass) { return static_cast<unsigned>(pass); }
+    constexpr unsigned PassCount = Index(Pass::Count);
+    constexpr unsigned ScenePassCount = Index(Pass::ProfilerHud);
+    // Two independent ranges. The gap between submissions is not GPU work.
+    constexpr unsigned GraphicsBegin = 2;
+    constexpr unsigned TimestampCount = GraphicsBegin + Index(Pass::Generation) + 1;
+    using Timestamps = std::array<std::uint64_t, TimestampCount>;
     using PassTimes = std::array<double, PassCount>;
-    std::optional<PassTimes> Decode(const Timestamps& ticks, std::uint64_t frequency);
+    std::optional<PassTimes> Decode(const Timestamps& ticks, std::uint64_t frequency, bool generated, bool overlay);
+    double GpuTotal(const PassTimes& times);
 
     struct MemorySample {
         std::optional<std::uint64_t> workingSet, privateBytes, local, localBudget, nonLocal, nonLocalBudget;

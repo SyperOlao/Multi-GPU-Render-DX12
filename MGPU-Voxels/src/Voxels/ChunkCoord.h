@@ -14,7 +14,7 @@ namespace Voxels {
             return x == other.x && y == other.y && z == other.z;
         }
         bool operator<(const Cell& other) const {
-            return std::tie(x,y,z) < std::tie(other.x,other.y,other.z);
+            return x!=other.x ? x<other.x : y!=other.y ? y<other.y : z<other.z;
         }
     };
     struct ChunkCoord {
@@ -25,7 +25,7 @@ namespace Voxels {
         }
 
         bool operator<(const ChunkCoord& b) const {
-            return std::tie(x, y, z) < std::tie(b.x, b.y, b.z);
+            return x!=b.x ? x<b.x : y!=b.y ? y<b.y : z<b.z;
         }
     };
     struct BlockAddress {

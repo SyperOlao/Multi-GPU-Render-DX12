@@ -32,6 +32,8 @@ namespace Common {
         EntityId entity = 0;
         MeshId mesh = 0;
         float visibility = 1.f;
+        int lod = 0;
+        std::size_t waterFaces = 0;
     };
 
     class VoxelModule final : public ISceneModule {
@@ -42,8 +44,10 @@ namespace Common {
         }
         VoxelTimings TakeTimings() { return std::exchange(timings_, {}); }
 
-        void BeginMetrics(Profiling::FrameMetrics* metrics);
-        void SampleQueues();
+        void SetLimits(Voxels::StreamMemory limits);
+        Voxels::StreamMemory Usage(const VoxelAssets& assets) const;
+        void BeginMetrics(Profiling::FrameMetrics* metrics, Profiling::GenerationProbe* probe = nullptr);
+        void SampleQueues(const VoxelAssets& assets);
         void Attach(Scene &, VoxelAssets &) override;
         void Update(Scene &, VoxelAssets &, float) override;
         void Detach(Scene &, VoxelAssets &) override;
@@ -57,6 +61,8 @@ namespace Common {
         void SetMeshingMode(MeshingMode mode);
         void ToggleMeshingMode();
         void ToggleGpuMeshing();
+        void ToggleGenerator(ID3D12CommandQueue* graphics, bool startup = false);
+        const wchar_t* GeneratorName() const;
         const char* MesherName() const;
         std::wstring SurfaceStatus(const Scene& scene) const;
         bool HasBiomeMaps() const {
@@ -68,6 +74,8 @@ namespace Common {
         void Restore(Scene& scene,const Voxels::WorldConfig& config,Voxels::WorldSave& save);
         Voxels::SavedCamera Viewpoint(const Scene& scene,const Voxels::WorldSave& save) const;
         const Voxels::TerrainStream& Terrain() const { return terrain_; }
+        const Voxels::SnowState& Snow() const { return weather_.Snow(); }
+        bool SupportsWeather() const { return pattern_==ChunkPattern::Terrain && !terrain_.Config().stage6; }
         void PrepareWeather(RenderScene& scene, double dt);
         void ResetEdits();
         bool Streaming() const { return streaming_; }
@@ -86,7 +94,12 @@ namespace Common {
         void PublishChunk(Scene& scene, VoxelAssets& assets, Voxels::ChunkCoord c, ChunkRenderData& item);
         void RetireChunks(Scene& scene, VoxelAssets& assets);
         void UpdateShadows(Scene& scene) const;
-        void UpdateWindow(Scene& scene);
+        void UpdateWindow(Scene& scene, VoxelAssets& assets);
+        bool CanStage(VoxelAssets& assets, Voxels::StreamMemory cost);
+        void UpdateBudget(VoxelAssets& assets);
+        std::size_t waterFaces_=0;
+        bool pressure_=false;
+        unsigned reclaimTick_=0, cooling_=0;
         int radius_;
         int cameraOffsetY_ = 0;
         bool streaming_ = false;
@@ -100,6 +113,7 @@ namespace Common {
         Voxels::VoxelWorld world_;
         VoxelTimings timings_;
         Profiling::FrameMetrics* metrics_ = nullptr;
+        Profiling::GenerationProbe* generationProbe_ = nullptr;
         std::map<Voxels::ChunkCoord, ChunkRenderData> renderData_;
         struct StagedMesh { MeshId mesh = 0; Voxels::ChunkTicket ticket{}; };
         std::map<Voxels::ChunkCoord, StagedMesh> staged_;
@@ -109,6 +123,7 @@ namespace Common {
         bool resetScene_ = true;
         MeshingMode mode_;
         bool gpuMeshing_ = false;
+        bool generatorInitialized_ = false, generatorUnavailable_ = false;
         Voxels::BlockType selected_ = Voxels::BlockType::Grass;
     };
 }

@@ -14,7 +14,7 @@
 #ifndef MGPU_VOXELS_RENDERSCENE_H
 #define MGPU_VOXELS_RENDERSCENE_H
 
-namespace Voxels { struct SurfaceTile; struct WeatherSprite; struct WaterFace; }
+namespace Voxels { struct SurfaceTile; struct WeatherSprite; struct WaterFace; struct SnowCap; }
 
 namespace Common {
     using EntityId = std::uint64_t;
@@ -53,8 +53,10 @@ namespace Common {
         DirectX::BoundingSphere shadowBounds{};
         std::vector<RenderItem> items;
         float terrainRadius = 0.f;
+        float overcast = 0.f;
         // Consumed by PrepareFrame before the next simulation step.
         const std::vector<Voxels::WeatherSprite>* weather = nullptr;
+        const std::vector<Voxels::SnowCap>* snowCover = nullptr;
 
         void AddDirectionalLight(const LightData &light, bool castsShadow);
     };

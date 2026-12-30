@@ -16,7 +16,7 @@ namespace Profiling {
     };
 
     // Owned by the application, independent of the scene and engine wrappers.
-    class Profiler {
+    class Profiler : public GenerationProbe {
     public:
         virtual ~Profiler() = default;
         virtual void ToggleOverlay() = 0;
@@ -26,9 +26,11 @@ namespace Profiling {
         virtual FrameMetrics* BeginFrame() = 0;
         virtual void BeforeAcquire() = 0;
         virtual void AfterAcquire() = 0;
-        virtual RenderProbe* BeginCommands(ID3D12GraphicsCommandList* list, int width, int height) = 0;
+        virtual bool TimingGpu() const = 0;
+        virtual RenderProbe* BeginCommands(ID3D12GraphicsCommandList* list, ID3D12GraphicsCommandList* prologue,
+                                           int width, int height) = 0;
         virtual void BeforePresent() = 0;
-        virtual void EndFrame(std::uint64_t fenceValue, Workload workload) = 0;
+        virtual void EndFrame(std::uint64_t fenceValue, TimePoint presented, Workload workload) = 0;
     };
 
     std::unique_ptr<Profiler> CreateProfiler(ID3D12CommandQueue* queue, ID3D12Fence* fence,

@@ -22,7 +22,8 @@ namespace Common {
         SsaoVS, SsaoPS, SsaoBlurVS, SsaoBlurPS,
         QuadVS, QuadPS, VoxelVS, VoxelPS, VoxelGridVS, VoxelGridPS,
         IndirectVS, IndirectGridVS, IndirectShadowVS, IndirectNormalsVS,
-        LeafPS, LeafGridPS, LeafShadowPS, LeafNormalsPS, WaterVS, WaterPS, WaterGridPS
+        LeafPS, LeafGridPS, LeafShadowPS, LeafNormalsPS, WaterVS, WaterPS, WaterGridPS,
+        SnowCoverVS, SnowCoverPS, SnowNormalsPS
     };
     enum class ChunkPattern { Full, Random, Checkerboard, Terrain  };
 }

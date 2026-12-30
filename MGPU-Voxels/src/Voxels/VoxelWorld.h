@@ -2,10 +2,11 @@
 // Created by SyperOlao on 17.12.2026.
 //
 #pragma once
-#include "ChunkCoord.h"
+#include "ChunkLod.h"
 #include "ChunkNeighbors.h"
 #include <algorithm>
 #include <map>
+#include <memory>
 #include <chrono>
 #include <optional>
 #include <deque>
@@ -14,13 +15,20 @@
 #define MGPU_VOXELS_VOXELWORLD_H
 
 namespace Voxels {
+    struct GpuBlocks;
     struct ChunkState {
         VoxelChunk blocks;
-        bool dirty = false;
+        std::shared_ptr<const GpuBlocks> generated;
+        ChunkLod lod;
+        bool dirty = false, lodOnly = false;
         std::chrono::steady_clock::time_point dirtySince{};
         std::uint64_t revision = 0;
         std::uint64_t generation = 0;
         bool loading = false;
+        // A backend change refreshes an already published chunk. Continue
+        // picking its old IDs while new mesh scheduling is held back.
+        bool refreshing = false;
+        bool Readable() const { return !loading || refreshing; }
     };
 
     class VoxelWorld {
@@ -53,6 +61,12 @@ namespace Voxels {
         }
 
         [[nodiscard]] ChunkNeighbors Neighbors(ChunkCoord c) const;
+        ChunkNeighbors MeshNeighbors(ChunkCoord c, VoxelChunk& scratch) const;
+        void SetDetailMask(ChunkCoord c, std::uint64_t mask);
+        const std::array<unsigned,3>& LodCounts() const { return lodCounts_; }
+        void SelectLods(ChunkCoord camera, int maxLevel, int minY, int maxY);
+        void RetryMesh(ChunkCoord c) { MarkDirty(c); }
+        bool EdgesReady(ChunkCoord c) const { return Bounds().Contains(c) && CanMesh(c); }
 
         [[nodiscard]] const std::map<ChunkCoord, ChunkState> &Chunks() const { return chunks_; }
 
@@ -64,13 +78,18 @@ namespace Voxels {
             std::sort(dirty_.begin(), dirty_.end(), before);
             blockedPrefix_ = 0;
         }
-        void Replace(ChunkCoord c, VoxelChunk blocks);
+        void Replace(ChunkCoord c, VoxelChunk blocks, std::shared_ptr<const GpuBlocks> generated = {});
         [[nodiscard]] std::uint64_t Revision(ChunkCoord c) const;
         [[nodiscard]] ChunkTicket Version(ChunkCoord c) const;
         [[nodiscard]] std::uint64_t WorldId() const { return worldId_; }
         void BeginWorld();
-        void SetLoading(ChunkCoord c, bool loading) {
-            chunks_.at(c).loading = loading;
+        void SetLoading(ChunkCoord c, bool loading, bool refreshing = false) {
+            auto& state = chunks_.at(c);
+            state.loading = loading;
+            state.refreshing = refreshing;
+            // Keep the readable palette and displayed mesh. Old in-flight
+            // builds retain their own reference to the GPU slice.
+            if (loading) state.generated.reset();
             blockedPrefix_ = 0;
         }
         void PrioritizeEdit(Cell p);
@@ -87,7 +106,7 @@ namespace Voxels {
         [[nodiscard]] const VoxelChunk *Find(ChunkCoord c) const;
 
         bool WriteBlock(Cell global, BlockType type, int level, bool flow);
-        void MarkDirty(ChunkCoord c);
+        void MarkDirty(ChunkCoord c, bool lodOnly=false);
         void MarkNeighbors(ChunkCoord c);
         bool CanMesh(ChunkCoord c) const;
         std::uint64_t worldId_ = 1, generation_ = 0;
@@ -96,6 +115,7 @@ namespace Voxels {
         ChunkCoord first_{}, last_{};
         std::map<ChunkCoord, ChunkState> chunks_;
         WaterLevels levels_;
+        std::array<unsigned,3> lodCounts_{};
         bool keepSides_ = false;
         std::map<ChunkCoord,VoxelChunk> borders_;
         std::deque<ChunkCoord> dirty_;

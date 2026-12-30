@@ -1,5 +1,6 @@
 #pragma once
 #include "Profiling/RenderProbe.h"
+#include "Profiling/FrameMetrics.h"
 #include <d3d12.h>
 #include <dxgi1_4.h>
 #include <wrl/client.h>
@@ -15,6 +16,7 @@ namespace Common {
     class VoxelBenchmark : private Profiling::RenderProbe {
     public:
         VoxelBenchmark(int radius, ID3D12CommandQueue* queue);
+        Profiling::FrameMetrics* BeginMetrics() { metrics_={}; return &metrics_; }
         void Begin(VoxelModule& voxels);
         void SetCamera(CameraView& view) const;
         Profiling::RenderProbe* BeginCommands(ID3D12GraphicsCommandList* cmd);
@@ -35,6 +37,10 @@ namespace Common {
             unsigned rebuilt, chunks, draws;
             double cpuSubmitMs;
             UINT64 localBytes;
+            bool gpuGeneration;
+            Profiling::GenerationMetrics generation;
+            double gpuMeshMs;
+            Profiling::Latency firstDraw;
         };
         void Start(Profiling::Pass pass) override;
         void Finish() override;
@@ -46,6 +52,7 @@ namespace Common {
         ID3D12GraphicsCommandList* commands_ = nullptr;
         UINT64 frequency_ = 0;
         Clock::time_point frameStart_;
+        Profiling::FrameMetrics metrics_;
         double cpuSubmitMs_ = 0;
         std::vector<Row> rows_;
         int radius_;

@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <numeric>
 #include <string>
 
 namespace Profiling {
@@ -36,7 +35,7 @@ namespace {
         }
         void Row(float y, const char* name, double value, double total, ImU32 accent) const {
             char label[32];
-            std::snprintf(label, sizeof(label), "%.3f", value);
+            std::snprintf(label, sizeof(label), value > 0 && value < .01 ? "%.5f" : "%.3f", value);
             Label(16, y, name);
             Label(336, y, label, Text, true);
             Box(151, y + 6, 116, 5, Edge, 2);
@@ -61,12 +60,12 @@ namespace {
             }
         }
 
-        void Paint(const History& history, bool recording, bool csvFailed) const {
+        void Paint(const History& history, double frameMs, bool recording, bool csvFailed) const {
             const auto summary = history.Summarize();
             const auto& frames = history.Frames();
             char buf[96];
-            Box(0, 0, 352, 732, Ink, 10);
-            draw->AddRect(Point(0, 0), Point(352, 732), Edge, 10 * scale);
+            Box(0, 0, 352, 852, Ink, 10);
+            draw->AddRect(Point(0, 0), Point(352, 852), Edge, 10 * scale);
             Label(16, 12, "VOXELS    /    FRAME PROFILER", Mint, false, 13);
             if (recording) {
                 draw->AddCircleFilled(Point(278, 19), 3.5f * scale, Red);
@@ -75,119 +74,147 @@ namespace {
                 std::snprintf(buf, sizeof(buf), "%zu frames", frames.size());
                 Label(336, 12, buf, Muted, true, 13);
             }
-            if (summary.frameMs > 0) {
-                std::snprintf(buf, sizeof(buf), "%.0f FPS", 1000 / summary.frameMs);
+            if (frameMs > 0) {
+                std::snprintf(buf, sizeof(buf), "%.2f FPS", 1000 / frameMs);
                 Label(16, 35, buf, Text, false, 25);
-                std::snprintf(buf, sizeof(buf), "%.2f ms", summary.frameMs);
+                std::snprintf(buf, sizeof(buf), "%.2f ms", frameMs);
                 Label(336, 32, buf, Text, true, 18);
-                std::snprintf(buf, sizeof(buf), "P99   %.2f ms", summary.p99Ms);
-                Label(336, 54, buf, Muted, true, 14);
+                Label(16, 59, "Average over >= 1 s", Muted, false, 13);
+                if (summary.frameMs > 0) {
+                    std::snprintf(buf, sizeof(buf), "P99   %.2f ms", summary.p99Ms);
+                    Label(336, 54, buf, Muted, true, 14);
+                } else Label(336, 54, "P99   n/a", Muted, true, 14);
             } else Label(16, 40, "Waiting for frames...", Muted);
             Graph(history, summary);
 
-            const auto gpu = std::accumulate(summary.gpu.begin(), summary.gpu.end(), 0.0);
-            Label(16, 142, "GPU    /    GRAPHICS", Mint, false, 13);
+            // Keep the breakdown, weather cost and queue counters on one
+            // completed frame, even when the last 240 frames span minutes.
+            const Sample empty{};
+            const auto& last = frames.empty() ? empty : frames.back();
+            const auto gpu = last.gpu ? GpuTotal(*last.gpu) : 0.;
+            std::snprintf(buf, sizeof(buf), "GPU TOTAL    /    #%llu", last.id);
+            Label(16, 142, frames.empty() ? "GPU TOTAL" : buf, Mint, false, 13);
             std::snprintf(buf, sizeof(buf), "%.3f ms", gpu);
-            Label(336, 140, summary.gpuSamples ? buf : "No timestamps", Mint, true);
-            constexpr const char* names[]{"Uploads", "Shadows", "Normals", "SSAO + blur", "Main pass", "Output"};
-            static_assert(std::size(names) == PassCount);
+            Label(336, 140, last.gpu ? buf : "No timestamps", Mint, true);
+            struct Stage { Pass pass; const char* name; };
+            constexpr Stage stages[]{
+                {Pass::Generation, "Block generation"}, {Pass::Uploads, "Uploads + barriers"},
+                {Pass::Shadows, "Shadows"}, {Pass::Normals, "Normals"}, {Pass::Ssao, "SSAO + blur"},
+                {Pass::Main, "Main pass"}, {Pass::Output, "Output"}, {Pass::ProfilerHud, "Profiler HUD"},
+                {Pass::PresentBarrier, "Present barrier"}, {Pass::Resolve, "Profiler queries"}
+            };
+            static_assert(std::size(stages) == PassCount);
             for (unsigned i = 0; i < PassCount; ++i) {
+                const auto& stage = stages[i];
                 const float y = 165.f + 20 * i;
-                if (summary.gpuSamples) Row(y, names[i], summary.gpu[i], gpu, Mint);
-                else Label(16, y, names[i], Muted);
+                if (last.gpu) Row(y, stage.name, (*last.gpu)[Index(stage.pass)], gpu, Mint);
+                else Label(16, y, stage.name, Muted);
             }
 
-            Box(16, 292, 320, 1, Edge);
-            const auto cpu = summary.updateMs + summary.acquireMs + summary.prepareMs
-                           + summary.recordSubmitMs + summary.presentMs;
-            Label(16, 303, "CPU    /    MAIN THREAD", Blue, false, 13);
-            std::snprintf(buf, sizeof(buf), "%.3f ms", cpu);
-            Label(336, 301, buf, Blue, true);
-            Row(326, "Update", summary.updateMs, cpu, Blue);
-            Row(346, "Acquire / wait", summary.acquireMs, cpu, Amber);
-            Row(366, "Prepare", summary.prepareMs, cpu, Blue);
-            Row(386, "Record + submit", summary.recordSubmitMs, cpu, Blue);
-            Row(406, "Present", summary.presentMs, cpu, Amber);
-            Box(16, 434, 320, 1, Edge);
-            Label(16, 445, "VOXELS    /    GEOMETRY", Muted, false, 13);
+            Box(16, 372, 320, 1, Edge);
+            const auto cpu = last.updateMs + last.acquireMs + last.prepareMs
+                           + last.recordSubmitMs + last.presentMs;
+            std::snprintf(buf, sizeof(buf), "CPU STAGES    /    #%llu", last.id);
+            Label(16, 383, frames.empty() ? "CPU STAGES" : buf, Blue, false, 13);
+            if (!frames.empty()) {
+                std::snprintf(buf, sizeof(buf), "%.3f ms", cpu);
+                Label(336, 381, buf, Blue, true);
+                Row(406, "Update", last.updateMs, cpu, Blue);
+                Row(426, "Acquire / wait", last.acquireMs, cpu, Amber);
+                Row(446, "Prepare", last.prepareMs, cpu, Blue);
+                Row(466, "Record + submit", last.recordSubmitMs, cpu, Blue);
+                Row(486, "Present", last.presentMs, cpu, Amber);
+            } else Label(336, 381, "Waiting for data", Muted, true);
+            Box(16, 514, 320, 1, Edge);
+            Label(16, 525, "VOXELS    /    GEOMETRY", Muted, false, 13);
             if (!frames.empty()) {
                 const auto& w = frames.back().work;
                 std::snprintf(buf, sizeof(buf), "%u chunks     %llu quads     %u voxel draws",
                               w.mainChunks, w.quads, w.voxelDraws);
-                Label(16, 465, buf);
+                Label(16, 545, buf);
             }
             if (const auto& edit = history.LastChange()) {
                 const auto& w = edit->work;
-                std::snprintf(buf, sizeof(buf), "Gen %.2f    Mesh %.2f    Upload %.2f ms",
+                std::snprintf(buf, sizeof(buf), "CPU ms    Gen %.2f    Mesh %.2f    Upload %.2f",
                               w.generationMs, w.meshMs, w.uploadMs);
-                Label(16, 488, buf, Text, false, 14);
-                std::snprintf(buf, sizeof(buf), "Last change    %u rebuilt    %.1f KiB",
-                              w.rebuilt, w.uploadBytes / 1024.0);
-                Label(16, 509, buf, Muted, false, 14);
+                Label(16, 568, buf, Text, false, 14);
+                std::snprintf(buf, sizeof(buf), "Change #%llu    %u rebuilt    %.1f KiB",
+                              edit->id, w.rebuilt, w.uploadBytes / 1024.0);
+                Label(16, 589, buf, Muted, false, 14);
                 if (edit->frameMs > 0) {
                     std::snprintf(buf, sizeof(buf), "%.2f ms", edit->frameMs);
-                    Label(336, 509, buf, Amber, true, 14);
+                    Label(336, 589, buf, Amber, true, 14);
                 }
             } else {
-                Label(16, 493, "No chunk changes recorded", Muted, false, 14);
+                Label(16, 573, "No chunk changes recorded", Muted, false, 14);
             }
-            Box(16, 534, 320, 1, Edge);
+            Box(16, 614, 320, 1, Edge);
             if (!frames.empty()) {
                 const auto& m = frames.back().metrics;
                 const auto& p = m.workers;
                 const auto& u = m.uploads;
-                Label(16, 544, "CHUNK QUEUES", Mint, false, 13);
+                Label(16, 624, "CHUNK QUEUES", Mint, false, 13);
                 std::snprintf(buf, sizeof(buf), "%s    %u resident    %u dirty",
                               m.gpuMeshing ? "GPU" : p.count ? "CPU pool" : "CPU sync", m.resident, m.dirtyAfter);
-                Label(336, 544, buf, Text, true, 14);
+                Label(336, 624, buf, Text, true, 14);
                 if (p.count) {
                     double busy = 0, capacity = 0;
                     for (const auto& f : frames) {
                         busy += f.metrics.workers.busyMs;
                         capacity += f.metrics.workers.intervalMs * f.metrics.workers.count;
                     }
-                    std::snprintf(buf, sizeof(buf), "%u queued   %u/%u busy   %u ready   avg %.1f%%",
+                    std::snprintf(buf, sizeof(buf), "CPU   %u queued   %u/%u busy   %u ready   avg %.1f%%",
                                   p.queued, p.active, p.count, p.ready, capacity > 0 ? 100 * busy / capacity : 0);
-                    Label(16, 565, buf, Text, false, 14);
-                } else Label(16, 565, "Meshing on main thread", Muted, false, 14);
+                    Label(16, 645, buf, Text, false, 14);
+                } else Label(16, 645, m.gpuMeshing ? "GPU meshing" : "Meshing on main thread", Muted, false, 14);
                 std::snprintf(buf, sizeof(buf), "Uploads   %u pending   %u in flight   %.1f KiB",
                               u.pending, u.inFlight, u.inFlightBytes / 1024.);
-                Label(16, 585, buf, Text, false, 14);
+                Label(16, 665, buf, Text, false, 14);
                 if (const auto& g = m.generation; g.pending || g.inFlight) {
-                    std::snprintf(buf, sizeof(buf), "Terrain   %u pending   %u in flight%s",
-                                  g.pending, g.inFlight, g.paused ? "   paused" : "");
-                    Label(16, 605, buf, g.paused ? Amber : Mint, false, 14);
+                    std::snprintf(buf, sizeof(buf), "Terrain %s   %u pending   %u in flight%s",
+                                  m.gpuGeneration ? "GPU" : "CPU", g.pending, g.inFlight, g.paused ? "   paused" : "");
+                    Label(16, 685, buf, g.paused ? Amber : Mint, false, 14);
                 } else if (const auto& l = history.LastDraw(); l.count) {
                     std::snprintf(buf, sizeof(buf), "First draw   %u   avg %.2f   max %.2f ms", l.count, l.Mean(), l.maxMs);
-                    Label(16, 605, buf, Amber, false, 14);
-                } else Label(16, 605, "Waiting for first mesh draw", Muted, false, 14);
-                Box(16, 630, 320, 1, Edge);
+                    Label(16, 685, buf, Amber, false, 14);
+                } else Label(16, 685, "Waiting for first mesh draw", Muted, false, 14);
+                Box(16, 710, 320, 1, Edge);
                 const auto& mem = frames.back().memory;
                 constexpr double MiB = 1048576.;
-                Label(16, 640, "MEMORY    /    MiB", Blue, false, 13);
+                Label(16, 720, "MEMORY    /    MiB", Blue, false, 13);
                 if (mem.workingSet) {
                     std::snprintf(buf, sizeof(buf), "Working set    %.0f", *mem.workingSet / MiB);
-                    Label(336, 640, buf, Text, true, 14);
+                    Label(336, 720, buf, Text, true, 14);
                 }
                 if (mem.local && mem.localBudget) {
                     std::snprintf(buf, sizeof(buf), "GPU local    %.0f / %.0f", *mem.local / MiB, *mem.localBudget / MiB);
-                    Label(16, 663, buf, Text, false, 14);
-                } else Label(16, 663, "GPU local    n/a", Muted, false, 14);
+                    Label(16, 743, buf, Text, false, 14);
+                } else Label(16, 743, "GPU local    n/a", Muted, false, 14);
                 if (mem.nonLocal) {
                     std::snprintf(buf, sizeof(buf), "Non-local    %.0f", *mem.nonLocal / MiB);
-                    Label(336, 663, buf, Text, true, 14);
+                    Label(336, 743, buf, Text, true, 14);
                 }
             }
             if (!frames.empty()) {
                 const auto& m = frames.back().metrics;
                 std::snprintf(buf,sizeof(buf),"Weather   %u particles   %.2f ms   %.0f KiB pool",
                               m.particles,m.weatherMs,m.weatherBytes/1024.);
-                Label(16,684,buf,Mint,false,13);
+                Label(16,764,buf,Mint,false,13);
             }
-            Box(16, 702, 320, 1, Edge);
-            Label(16, 709, "F11   Hide", Muted, false, 14);
-            if (csvFailed) Label(336, 709, "CSV write failed", Red, true, 14);
-            else Label(336, 709, recording ? "F10   Stop recording" : "F10   Record CSV", Text, true, 14);
+            if (!frames.empty() && frames.back().metrics.ramLimit) {
+                const auto& m=frames.back().metrics;
+                std::snprintf(buf,sizeof(buf),"LOD 0/1/2   %u / %u / %u    XZ %d    prefetch %s",
+                              m.lod[0],m.lod[1],m.lod[2],m.activeRadius,m.prefetch ? "on" : "off");
+                Label(16,784,buf,Text,false,13);
+                constexpr double MiB=1048576.;
+                std::snprintf(buf,sizeof(buf),"Terrain MiB    RAM %.1f / %.0f     VRAM %.1f / %.0f",
+                              m.terrainRam/MiB,m.ramLimit/MiB,m.terrainVram/MiB,m.vramLimit/MiB);
+                Label(16,803,buf,Blue,false,13);
+            }
+            Box(16, 822, 320, 1, Edge);
+            Label(16, 829, "F11   Hide", Muted, false, 14);
+            if (csvFailed) Label(336, 829, "CSV write failed", Red, true, 14);
+            else Label(336, 829, recording ? "F10   Stop recording" : "F10   Record CSV", Text, true, 14);
         }
     };
 }
@@ -243,8 +270,8 @@ void Overlay::Draw(ID3D12GraphicsCommandList* list, const Sample& current, const
     io.DisplaySize = {static_cast<float>(current.width), static_cast<float>(current.height)};
     ImGui_ImplDX12_NewFrame();
     ImGui::NewFrame();
-    Panel panel{ImGui::GetForegroundDrawList(), std::min({1.f, current.width / 380.f, current.height / 760.f})};
-    panel.Paint(history, recording, csvFailed);
+    Panel panel{ImGui::GetForegroundDrawList(), std::min({1.f, current.width / 380.f, current.height / 880.f})};
+    panel.Paint(history, current.metrics.displayFrameMs, recording, csvFailed);
     ImGui::Render();
     ID3D12DescriptorHeap* heaps[]{heap_.Get()};
     list->SetDescriptorHeaps(1, heaps);

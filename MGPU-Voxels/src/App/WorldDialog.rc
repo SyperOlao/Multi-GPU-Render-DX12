@@ -52,7 +52,8 @@ BEGIN
     LTEXT           "Авто учитывает климат биома", -1, 149, 286, 120, 11
     LTEXT           "Слот (1–999999)", -1, 11, 314, 72, 10
     EDITTEXT        IDC_SLOT, 85, 311, 51, 15, ES_AUTOHSCROLL | ES_NUMBER
-    LTEXT           "Автосохранение · F12 вручную", -1, 149, 314, 129, 11
+    LTEXT           "LOD", -1, 149, 314, 24, 11
+    COMBOBOX        IDC_LOD, 173, 311, 105, 64, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
     LTEXT           "Другой слот, seed или рельеф открывает отдельный мир.", IDC_STATUS, 11, 331, 266, 17
     DEFPUSHBUTTON   "Применить", IDOK, 146, 348, 62, 18
     PUSHBUTTON      "Отмена", IDCANCEL, 214, 348, 64, 18

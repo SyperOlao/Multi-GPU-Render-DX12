@@ -47,6 +47,8 @@ namespace Common {
         std::vector<DrawItem> draws;
         std::shared_ptr<StructuredUploadBuffer<Voxels::WaterQuad>> water;
         std::shared_ptr<StructuredUploadBuffer<Voxels::EffectData>> effects;
+        std::shared_ptr<StructuredUploadBuffer<Voxels::SnowCap>> snowCover;
+        UINT snowCount = 0;
         UINT waterCount = 0;
         UINT64 fenceValue = 0;
         bool hasShadowLight = false;

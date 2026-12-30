@@ -75,12 +75,28 @@ namespace Voxels {
             Result result{job.ticket};
             try {
                 result.surface = std::move(job.surface);
-                auto cells = generate_(job.ticket.coord, job.settings, result.surface);
-                // Return the base values in the same allocation. The owner
-                // uses them to drop changes which restore generated terrain.
-                for (auto& edit : job.edits) std::swap(cells[edit.cell],edit.type);
+                using Clock = std::chrono::steady_clock;
+                using Ms = std::chrono::duration<double,std::milli>;
+                const auto start = Clock::now();
+                const auto c = job.ticket.coord;
+                if (job.gpu) {
+                    if (!result.surface)
+                        result.surface = std::make_shared<SurfaceTile>(VoxelTerrain::Columns(c,job.settings));
+                    if (job.settings.HasFeatures())
+                        result.sites = TerrainFeatures::PlantSites(FirstCell(c),*result.surface);
+                    result.prepareMs = Ms(Clock::now()-start).count();
+                    result.preparedForGpu = true;
+                } else {
+                    auto cells = generate_(c, job.settings, result.surface);
+                    const auto generated = Clock::now();
+                    result.generateMs = Ms(generated-start).count();
+                    for (auto& edit : job.edits) std::swap(cells[edit.cell],edit.type);
+                    result.editMs = Ms(Clock::now()-generated).count();
+                    result.blocks = VoxelChunk::Pack(cells);
+                }
+                // During GPU preparation the edits are still inputs. Both
+                // backends return the original IDs in this same allocation.
                 result.originals = std::move(job.edits);
-                result.blocks = VoxelChunk::Pack(cells);
             } catch (...) {
                 result.error = std::current_exception();
             }
