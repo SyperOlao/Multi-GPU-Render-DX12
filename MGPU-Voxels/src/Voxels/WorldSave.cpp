@@ -1,5 +1,6 @@
 #include "WorldSave.h"
 #include <windows.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -12,7 +13,7 @@ namespace Voxels {
     namespace fs = std::filesystem;
     namespace {
         using Changes = TerrainStream::Changes;
-        constexpr unsigned Format = 1;
+        constexpr unsigned Format = 2;
         constexpr std::size_t MaxBytes = 64*1024*1024, MaxChanges = 1024*1024;
         constexpr int N = VoxelChunk::Size;
 
@@ -97,7 +98,13 @@ namespace Voxels {
             const auto& cam=state.camera;
             Writer out;
             out.data="MGVW";
-            out.Word(Format);
+            // Keep the original format for worlds without fractional levels.
+            const bool partial = std::any_of(state.edits.begin(),state.edits.end(),[](const auto& chunk) {
+                return std::any_of(chunk.second.begin(),chunk.second.end(),[](const auto& cell) {
+                    return cell.second.waterLevel!=0;
+                });
+            });
+            out.Word(partial ? Format : 1);
             out.Text(WorldSave::Id(config));
             out.Word(config.slot);
             out.Word(w.seed);
@@ -124,7 +131,7 @@ namespace Voxels {
                         if (!base) base=VoxelTerrain::Generate(it->first,w);
                         delta.original=base->at(cell->first);
                     }
-                    if (delta.type==delta.original) cell=cells.erase(cell);
+                    if (delta.type==delta.original && !delta.waterLevel) cell=cells.erase(cell);
                     else ++cell;
                 }
                 total+=cells.size();
@@ -137,7 +144,7 @@ namespace Voxels {
                 out.Word(chunk.x); out.Word(chunk.y); out.Word(chunk.z);
                 out.Word(static_cast<unsigned>(cells.size()));
                 for (const auto& [index,delta] : cells)
-                    out.Word(unsigned(index)|(unsigned(delta.type)<<16));
+                    out.Word(unsigned(index)|(unsigned(delta.type)<<16)|(unsigned(delta.waterLevel)<<24));
             }
             return std::move(out.data);
         }
@@ -145,7 +152,8 @@ namespace Voxels {
         Snapshot Decode(std::string_view data,const std::string& id) {
             Require(data.substr(0,4)=="MGVW","Unknown save signature.");
             Reader in{data.substr(4)};
-            Require(in.Word()==Format,"Unsupported save format. Original file preserved.");
+            const unsigned format=in.Word();
+            Require(format==1 || format==Format,"Unsupported save format. Original file preserved.");
             Require(in.Text()==id,"World ID does not match its directory.");
             Snapshot result;
             auto& config=result.config;
@@ -190,12 +198,15 @@ namespace Voxels {
                 auto& cells=result.edits[c];
                 Require(cells.empty(),"Duplicate chunk in save.");
                 for (unsigned j=0;j<n;++j) {
-                    const auto packed=in.Word(), index=packed&65535u, material=packed>>16;
+                    const auto packed=in.Word(), index=packed&65535u, material=(packed>>16)&255u;
+                    const auto level=static_cast<std::uint8_t>(packed>>24);
                     Require(index<VoxelChunk::Volume && material<BlockCount,"Invalid block in save.");
+                    Require(!level || (format>=2 && BlockType(material)==BlockType::Water &&
+                            level<VoxelWorld::FullWater),"Invalid water level in save.");
                     const int y=c.y*N+int(index/N%N);
                     Require(y>=w.minY && y<=w.maxY && !(w.HasCaves() && y==w.minY && !material),
                             "Saved edit is outside editable terrain.");
-                    Require(cells.emplace(index,TerrainStream::Change{BlockType(material),{}}).second,
+                    Require(cells.emplace(index,TerrainStream::Change{BlockType(material),{},false,level}).second,
                             "Duplicate saved block.");
                 }
             }

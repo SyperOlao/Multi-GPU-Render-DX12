@@ -76,6 +76,8 @@ add_library(VoxelGeometry STATIC
     src/Voxels/GenerationQueue.cpp
     src/Voxels/TerrainStream.h
     src/Voxels/TerrainStream.cpp
+    src/Voxels/WaterSimulation.cpp
+    src/Rendering/WaterSurface.cpp
     src/Voxels/SurfaceTile.h
     src/Voxels/TerrainFeatures.h
     src/Voxels/TerrainFeatures.cpp
@@ -109,7 +111,7 @@ if(BUILD_TESTING)
     add_dependencies(VoxelTests VoxelGpuTests)
     add_test(NAME VoxelGpuMeshing COMMAND VoxelGpuTests WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
     set_tests_properties(VoxelGpuMeshing PROPERTIES TIMEOUT 90)
-    foreach(suite IN ITEMS Palette Materials World Meshing Binary Visibility Streaming Streaming3D Generation Scheduler Settings Biomes Caves Features Water Weather Saves)
+    foreach(suite IN ITEMS Palette Materials World Meshing Binary Visibility Streaming Streaming3D Generation Scheduler Settings Biomes Caves Features Water WaterFlow Weather Saves)
         add_test(NAME Voxel${suite} COMMAND VoxelTests ${suite})
     endforeach()
     set_tests_properties(VoxelMaterials PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")

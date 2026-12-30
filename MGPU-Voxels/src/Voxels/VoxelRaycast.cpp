@@ -8,12 +8,34 @@
 #include <limits>
 
 namespace Voxels {
+    // Clip the ray's interval in this cell against the two sloping surface
+    // triangles. Signed distance in Y is linear on either side of u == v.
+    static std::optional<double> WaterContact(const VoxelWorld& world, Cell p,
+            const double* o, const double* d, double from, double to) {
+        const auto above = [&](double t) {
+            const double u = (o[0]-p.x)+t*d[0], v = (o[2]-p.z)+t*d[2];
+            return (o[1]-p.y)+t*d[1]-world.WaterHeight(p,u,v);
+        };
+        double a = above(from);
+        if (a<=0) return from;
+        double middle = to;
+        if (d[0]!=d[2]) middle = std::clamp(((o[2]-p.z)-(o[0]-p.x))/(d[0]-d[2]),from,to);
+        for (double end : {middle,to}) {
+            if (end<=from) continue;
+            const double b = above(end);
+            if (b<=0) return from+(end-from)*a/(a-b);
+            from = end;
+            a = b;
+        }
+        return {};
+    }
+
     template<class Sample>
     static std::optional<VoxelHit> TraceGrid(
         const Cell begin, const Cell end, Sample solid,
         const DirectX::SimpleMath::Vector3 &origin,
         const DirectX::SimpleMath::Vector3 &direction, Cell renderOrigin = {},
-        float* fraction = nullptr) {
+        float* fraction = nullptr, const VoxelWorld* world = nullptr) {
         const int lo[3] = {begin.x, begin.y, begin.z};
         const int hi[3] = {end.x, end.y, end.z};
         constexpr double inf = std::numeric_limits<double>::infinity();
@@ -61,12 +83,17 @@ namespace Voxels {
             const Cell current{cell[0], cell[1], cell[2]};
             const std::optional<bool> occupied = solid(current);
             if (!occupied) return std::nullopt;
-            if (*occupied) {
-                if (fraction) *fraction = static_cast<float>(enter);
-                return VoxelHit{current, previous};
-            }
-
             const double t = std::min({next[0], next[1], next[2]});
+            if (*occupied) {
+                std::optional<double> contact = enter;
+                if (world && !world->PartialWater().empty() && world->GetBlock(current)==BlockType::Water &&
+                    !world->Chunks().at(Locate(current).chunk).loading)
+                    contact = WaterContact(*world,current,o,d,enter,std::min(t,leave));
+                if (contact) {
+                    if (fraction) *fraction = static_cast<float>(*contact);
+                    return VoxelHit{current, previous};
+                }
+            }
             if (t >= leave)
                 return std::nullopt;
             enter = t;
@@ -101,7 +128,7 @@ namespace Voxels {
             }
             result.type = chunk.blocks.GetBlock(local.x,local.y,local.z);
             return result.type != BlockType::Air;
-        },start,delta,renderOrigin,&result.fraction);
+        },start,delta,renderOrigin,&result.fraction,&world);
         if (!hit) return {};
         result.cell = hit->block;
         return result;
@@ -123,7 +150,7 @@ namespace Voxels {
             if (state.loading) return {}; // Never pick through a layer of unknown blocks.
             const auto type = state.blocks.GetBlock(local.x,local.y,local.z);
             return Definition(type).pickable && !(water == WaterPick::Through && type == BlockType::Water);
-        }, origin, direction, renderOrigin);
+        }, origin, direction, renderOrigin, nullptr, &world);
     }
 
     std::optional<VoxelHit> Raycast(

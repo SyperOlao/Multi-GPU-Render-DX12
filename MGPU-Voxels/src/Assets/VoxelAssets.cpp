@@ -252,6 +252,7 @@ namespace Common {
     void VoxelAssets::Queue(MeshId id, Request request, std::function<bool()> current) {
         auto& slot = slots_.at(id);
         pending_.insert_or_assign(id, std::move(request));
+        slot.ready = false;
         slot.stillCurrent = std::move(current);
         ++slot.revision;
     }
@@ -344,6 +345,7 @@ namespace Common {
                 }
                 // Publishing an empty version also removes the previous surface.
                 slot->second.current = std::move(upload.version);
+                slot->second.ready = true;
                 if (stats) {
                     ++stats->published;
                     const auto submitted = inFlight_.front().submitted;

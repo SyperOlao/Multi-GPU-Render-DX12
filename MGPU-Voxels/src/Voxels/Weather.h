@@ -33,8 +33,9 @@ namespace Voxels {
     public:
         static constexpr unsigned MaxParticles = 6144, MaxFalls = 24, MaxSegments = 48;
         static constexpr double Step = 1.0/60;
-        // Publish the exact same version as the meshes, even during streaming.
-        void Publish(const VoxelWorld& world, const TerrainStream& terrain);
+        // A window change rebuilds the collision snapshot. Edits update it in place.
+        void Publish(const VoxelWorld& world, const TerrainStream& terrain,
+                     const std::vector<Cell>& changes = {}, bool streaming = false);
         void Configure(WeatherSettings options);
         void Update(double seconds, Vec eye, Cell renderOrigin);
         void Reset();
@@ -61,7 +62,11 @@ namespace Voxels {
         };
         Column* At(int x,int z);
         Column* Below(Vec p);
+        float Surface(Vec p, const Column& column) const;
+        void PublishChanges(const VoxelWorld& world, const TerrainStream& terrain,
+                          const std::vector<Cell>& changes);
         void FindFalls();
+        void FindFall(int cx, int cz);
         void Tick(Vec eye);
         void Emit(Particle particle);
         void Splash(Vec contact, bool water, int drop);

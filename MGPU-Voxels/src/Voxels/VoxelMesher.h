@@ -21,6 +21,7 @@ namespace Voxels {
 
     class VoxelMesher {
     public:
+        static std::vector<unsigned> BuildWater(const ChunkNeighbors& chunk);
         static GeometryGenerator::MeshData BuildCulling(const ChunkNeighbors& chunk);
         static GeometryGenerator::MeshData BuildGreedyMeshing(const ChunkNeighbors& chunk);
         static GeometryGenerator::MeshData BuildBinaryGreedy(const ChunkNeighbors& chunk,

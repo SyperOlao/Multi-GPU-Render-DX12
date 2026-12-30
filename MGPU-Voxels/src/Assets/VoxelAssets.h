@@ -59,6 +59,7 @@ namespace Common {
         void ObserveMainDraw(MeshId id);
         MeshId CreateMeshSlot();
         void RemoveMesh(MeshId id);
+        bool MeshReady(MeshId id) const { return slots_.at(id).ready; }
         void QueueMesh(MeshId id, GeometryGenerator::MeshData data, MeshLayout layout,
                        std::function<bool()> current = {}, Profiling::TimePoint dirtySince = {});
         void QueueGpuMesh(MeshId id, const Voxels::ChunkNeighbors& chunk, bool merge,
@@ -76,6 +77,7 @@ namespace Common {
         void BuildMaterials();
         struct Slot {
             ModelVersion current;
+            bool ready = true; // An empty slot needs no upload.
             std::uint64_t revision = 0;
             std::function<bool()> stillCurrent;
         };

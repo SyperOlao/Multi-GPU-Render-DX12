@@ -5,6 +5,7 @@
 #include "VoxelModule.h"
 #include "Scene/Scene.h"
 #include "Rendering/ChunkVisibility.h"
+#include "Rendering/WaterSurface.h"
 #include "Assets/VoxelAssets.h"
 #include <cmath>
 #include "Transform.h"
@@ -48,9 +49,9 @@ namespace Common {
 
     MeshId VoxelModule::StageMesh(VoxelAssets& assets, Voxels::ChunkCoord c) {
         auto& next = staged_[c];
-        if (next) assets.RemoveMesh(next);
-        next = assets.CreateMeshSlot();
-        return next;
+        if (next.mesh) assets.RemoveMesh(next.mesh);
+        next = {assets.CreateMeshSlot(),world_.Version(c)};
+        return next.mesh;
     }
 
     void VoxelModule::UpdateShadows(Scene& scene) const {
@@ -60,41 +61,135 @@ namespace Common {
             scene.SetShadowBounds(WindowShadow(shownLo_, shownHi_, origin_));
     }
 
-    // Slot IDs in the scene remain immutable until every affected neighbor has
-    // finished building and the graphics fence has released the whole batch.
-    void VoxelModule::SyncObjects(Scene& scene, VoxelAssets& assets) {
-        for (auto it = renderData_.begin(); it != renderData_.end();) {
-            if (world_.Bounds().Contains(it->first)) {
+    void VoxelModule::RetireChunks(Scene& scene, VoxelAssets& assets) {
+        const auto bounds = world_.Bounds();
+        const bool fade = streaming_ && !terrain_.Config().stage6 && !resetScene_;
+        for (auto it=renderData_.begin(); it!=renderData_.end();) {
+            const auto c = it->first;
+            auto& item = it->second;
+            if (!resetScene_ && bounds.Contains(c)) { ++it; continue; }
+            // Keep at most one outgoing ring. A teleport or a different world
+            // must never leave stale objects over the new terrain.
+            const auto withinRing = [](int v,int lo,int hi) { return v>=lo-1 && v<=hi+1; };
+            if (fade && item.entity && withinRing(c.x,bounds.first.x,bounds.last.x) &&
+                withinRing(c.y,bounds.first.y,bounds.last.y) && withinRing(c.z,bounds.first.z,bounds.last.z)) {
+                fading_.insert(c);
                 ++it;
                 continue;
             }
-            scene.RemoveObject(it->second.entity);
-            assets.RemoveMesh(it->second.mesh);
-            it = renderData_.erase(it);
+            if (item.entity) scene.RemoveObject(item.entity);
+            assets.RemoveMesh(item.mesh);
+            fading_.erase(c);
+            it=renderData_.erase(it);
         }
-        for (const auto& [c, mesh] : staged_) {
-            auto& item = renderData_[c];
-            if (item.mesh) assets.RemoveMesh(item.mesh);
-            if (!item.entity) {
-                auto object = MakeSceneObject(ObjectKind::Chunk);
-                object->GetTransform()->SetPosition(RelativePosition(Voxels::FirstCell(c), origin_));
-                item.entity = scene.AddObject(std::move(object));
-            }
-            item.mesh = mesh;
-            RenderableDesc desc{mesh, assets.MaterialIndex(BuiltinMaterial::Seamless)};
-            if (HasBiomeMaps()) desc.surface = terrain_.Columns(c);
-            scene.SetRenderable(item.entity, std::move(desc));
+        for (auto it=dynamicWater_.begin();it!=dynamicWater_.end();) {
+            if (resetScene_ || !bounds.Contains(*it)) it=dynamicWater_.erase(it);
+            else ++it;
         }
-        staged_.clear();
-        publishing_ = false;
-        if (pattern_ == ChunkPattern::Terrain) weather_.Publish(world_,terrain_);
-        shownLo_ = world_.MinCell();
-        shownHi_ = world_.EndCell();
-        if (pattern_ == ChunkPattern::Terrain) {
-            shownLo_.y = std::max(shownLo_.y, terrain_.Config().world.minY);
-            shownHi_.y = std::min(shownHi_.y, terrain_.Config().world.maxY + 1);
+        if (resetScene_) world_.MarkAllDirty();
+        resetScene_=false;
+        shownLo_=world_.MinCell();
+        shownHi_=world_.EndCell();
+        if (pattern_==ChunkPattern::Terrain) {
+            shownLo_.y=std::max(shownLo_.y,terrain_.Config().world.minY);
+            shownHi_.y=std::min(shownHi_.y,terrain_.Config().world.maxY+1);
         }
         UpdateShadows(scene);
+    }
+
+    void VoxelModule::PublishChunk(Scene& scene, VoxelAssets& assets, Voxels::ChunkCoord c,
+                                   ChunkRenderData& item) {
+        const auto version=assets.ResolveMesh(item.mesh);
+        const auto& ranges=version.ranges;
+        RenderableDesc desc{item.mesh,assets.MaterialIndex(BuiltinMaterial::Seamless)};
+        if (HasBiomeMaps()) desc.surface=terrain_.Columns(c);
+        if (dynamicWater_.count(c)) {
+            // Solid mesh tickets deliberately survive flow. The water prefix of
+            // an older CPU or GPU mesh can therefore be empty or out of date.
+            desc.shapedWater=std::make_shared<std::vector<Voxels::WaterFace>>(
+                Voxels::ShapeWater(world_,c,Voxels::VoxelMesher::BuildWater(world_.Neighbors(c))));
+        } else if (ranges && !ranges->water.empty() && !world_.PartialWater().empty()) {
+            desc.shapedWater=std::make_shared<std::vector<Voxels::WaterFace>>(
+                Voxels::ShapeWater(world_,c,ranges->water));
+        }
+        const bool water=desc.shapedWater ? !desc.shapedWater->empty() : ranges && !ranges->water.empty();
+        if (!version.model && !version.indirect && !water) {
+            if (item.entity) scene.RemoveObject(item.entity);
+            item.entity=0;
+            fading_.erase(c);
+            return;
+        }
+        if (!item.entity) {
+            if (!fading_.count(c)) item.visibility=1.f;
+            auto object=MakeSceneObject(ObjectKind::Chunk);
+            object->GetTransform()->SetPosition(RelativePosition(Voxels::FirstCell(c),origin_));
+            item.entity=scene.AddObject(std::move(object));
+        }
+        desc.visibility=item.visibility;
+        scene.SetRenderable(item.entity,std::move(desc));
+    }
+
+    void VoxelModule::SyncObjects(Scene& scene, VoxelAssets& assets, float dt) {
+        const bool progressive=streaming_ && !terrain_.Config().stage6;
+        const bool settled=!terrain_.ActivePending() && !world_.DirtyCount() && scheduler_.Idle() && assets.Idle();
+        std::set<Voxels::ChunkCoord> refresh;
+        // A drop can also change the shared top corners in a diagonal chunk
+        // and the top of a column one layer below.
+        for (const auto p : changes_) {
+            const auto lo=Voxels::Locate({p.x-1,p.y-1,p.z-1}).chunk;
+            const auto hi=Voxels::Locate({p.x+1,p.y+1,p.z+1}).chunk;
+            for (int x=lo.x;x<=hi.x;++x) for (int z=lo.z;z<=hi.z;++z) for (int y=lo.y;y<=hi.y;++y) {
+                const Voxels::ChunkCoord c{x,y,z};
+                if (!world_.Bounds().Contains(c)) continue;
+                dynamicWater_.insert(c);
+                if (renderData_.count(c)) refresh.insert(c);
+            }
+        }
+        // A staged slot becomes visible only after its own fence, independently
+        // of generation, workers and uploads for the rest of the window.
+        if (progressive || settled) for (auto it=staged_.begin();it!=staged_.end();) {
+            const auto c=it->first;
+            const auto& pending=it->second;
+            if (!(world_.Version(c)==pending.ticket)) {
+                assets.RemoveMesh(pending.mesh);
+            } else {
+                if (!assets.MeshReady(pending.mesh)) { ++it; continue; }
+                auto& item=renderData_[c];
+                if (item.mesh) assets.RemoveMesh(item.mesh);
+                else if (progressive) {
+                    item.visibility=0.f;
+                    fading_.insert(c);
+                }
+                item.mesh=pending.mesh;
+                refresh.insert(c);
+            }
+            it=staged_.erase(it);
+        }
+        for (const auto c : refresh) PublishChunk(scene,assets,c,renderData_.at(c));
+        publishing_=!settled || !staged_.empty();
+
+        if (pattern_==ChunkPattern::Terrain && !terrain_.ActivePending() && (weatherRefresh_ || !changes_.empty())) {
+            if (weatherRefresh_) weather_.Publish(world_,terrain_,{},streaming_);
+            else weather_.Publish(world_,terrain_,changes_,streaming_);
+            weatherRefresh_=false;
+        }
+        changes_.clear();
+        const float step=std::clamp(dt,0.f,.05f)/.22f;
+        for (auto it=fading_.begin();it!=fading_.end();) {
+            const auto c=*it;
+            auto& item=renderData_.at(c);
+            const bool inside=world_.Bounds().Contains(c);
+            item.visibility=std::clamp(item.visibility+(inside ? step : -step),0.f,1.f);
+            if (!inside && item.visibility<=0) {
+                scene.RemoveObject(item.entity);
+                assets.RemoveMesh(item.mesh);
+                renderData_.erase(c);
+            } else {
+                scene.SetVisibility(item.entity,item.visibility);
+                if (!inside || item.visibility<1.f) { ++it; continue; }
+            }
+            it=fading_.erase(it);
+        }
     }
 
     void VoxelModule::SetBlock(const int x, const int y, const int z, const bool solid) {
@@ -102,7 +197,12 @@ namespace Common {
     }
 
     void VoxelModule::Edit(Voxels::Cell cell, Voxels::BlockType type) {
-        if (pattern_ == ChunkPattern::Terrain) terrain_.Edit(world_, cell, type);
+        if (pattern_ == ChunkPattern::Terrain) {
+            if (terrain_.Edit(world_, cell, type)) {
+                changes_.push_back(cell);
+                publishing_ = true;
+            }
+        }
         else if (world_.SetBlock(cell, type)) world_.PrioritizeEdit(cell);
     }
 
@@ -115,10 +215,12 @@ namespace Common {
             // Follow resizes the window incrementally, retaining edits and overlapping chunks.
             if (!old.view.SameRadii(config.view)) syncNeeded_ = true;
             terrain_.UpdateView(config);
-            if (!publishing_ && !syncNeeded_) weather_.Publish(world_,terrain_);
+            weatherRefresh_=true;
+            publishing_=true;
             return;
         }
-        if (!same) weather_.Reset();
+        resetScene_=true;
+        weather_.Reset();
         const auto start = Clock::now();
         terrain_.Open(world_, config);
         pattern_ = ChunkPattern::Terrain;
@@ -145,7 +247,7 @@ namespace Common {
             tr->SetPosition(saved->position);
             tr->SetEulerRotate(saved->angles);
             for (const auto& [c,item] : renderData_)
-                scene.FindObject(item.entity)->GetTransform()->SetPosition(RelativePosition(Voxels::FirstCell(c),origin_));
+                if (item.entity) scene.FindObject(item.entity)->GetTransform()->SetPosition(RelativePosition(Voxels::FirstCell(c),origin_));
             std::shared_ptr<Component> view=camera;
             view->Update();
             syncNeeded_=true;
@@ -155,6 +257,8 @@ namespace Common {
     void VoxelModule::PrepareWeather(RenderScene& scene,double dt) {
         if (pattern_ != ChunkPattern::Terrain || terrain_.Config().stage6 || !scene.camera) return;
         const auto start = Clock::now();
+        if (streaming_ && terrain_.Config().view.radiusXZ>=2)
+            scene.terrainRadius=float(terrain_.Config().view.radiusXZ*Voxels::VoxelChunk::Size);
         weather_.Update(dt,scene.camera->position,origin_);
         scene.weather = &weather_.Sprites();
         if (metrics_) {
@@ -202,7 +306,7 @@ namespace Common {
             tr->AdjustPosition(RelativePosition(origin_, next));
             origin_ = next;
             for (const auto& [c, item] : renderData_)
-                scene.FindObject(item.entity)->GetTransform()->SetPosition(RelativePosition(Voxels::FirstCell(c), origin_));
+                if (item.entity) scene.FindObject(item.entity)->GetTransform()->SetPosition(RelativePosition(Voxels::FirstCell(c), origin_));
             if (!renderData_.empty()) UpdateShadows(scene);
         } else if (!changed) return;
 
@@ -214,16 +318,14 @@ namespace Common {
     void VoxelModule::UpdateWindow(Scene& scene) {
         if (pattern_ != ChunkPattern::Terrain) return;
         const auto start = Clock::now();
+        world_.KeepSideBorders(streaming_ && !terrain_.Config().stage6);
         if (streaming_) {
             const auto camera = scene.ActiveCamera();
             if (!camera) return;
             const auto pos = camera->gameObject->GetTransform()->GetWorldPosition();
-            const auto center = CameraChunk(pos, origin_);
+            const auto center = StreamingCenter(CameraChunk(pos, origin_),terrain_.Config());
             const auto active = terrain_.Window(center);
             if (!syncNeeded_ && active == world_.Bounds()) return;
-            // Finish a nearby window while the camera is inside it. A jump past
-            // that window supersedes it immediately, without queuing a history of moves.
-            if (!syncNeeded_ && publishing_ && world_.Bounds().Contains(center)) return;
             const auto frustum = CameraFrustum({camera->GetViewMatrix(), camera->GetProjectionMatrix()});
             terrain_.Follow(world_, center, [&](Voxels::ChunkCoord c) {
                 return ChunkVisible(frustum, Matrix::CreateTranslation(RelativePosition(Voxels::FirstCell(c), origin_)));
@@ -247,23 +349,14 @@ namespace Common {
         syncNeeded_ = true;
     }
 
-    void VoxelModule::Update(Scene& scene, VoxelAssets &assets, float) {
-        if (publishing_ && !syncNeeded_ && !terrain_.ActivePending() && !world_.DirtyCount() &&
-            scheduler_.Idle() && assets.Idle())
-            SyncObjects(scene, assets);
+    void VoxelModule::Update(Scene& scene, VoxelAssets &assets, float dt) {
         UpdateOrigin(scene);
         if (streaming_ || syncNeeded_) UpdateWindow(scene);
-        if (syncNeeded_) {
-            for (auto it = staged_.begin(); it != staged_.end();) {
-                if (world_.Bounds().Contains(it->first)) {
-                    ++it;
-                    continue;
-                }
-                assets.RemoveMesh(it->second);
-                it = staged_.erase(it);
-            }
-            syncNeeded_ = false;
-            publishing_ = true;
+        if (syncNeeded_ || resetScene_) {
+            RetireChunks(scene,assets);
+            weatherRefresh_=true;
+            syncNeeded_=false;
+            publishing_=true;
         }
         const bool uploadsFull = assets.UploadsFull();
         if (!terrain_.Idle()) {
@@ -275,6 +368,10 @@ namespace Common {
                                         stats.started, stats.applied, stats.stale, uploadsFull};
             }
         }
+        if (pattern_ == ChunkPattern::Terrain)
+            terrain_.UpdateWater(world_,dt,false,&changes_);
+        if (publishing_ || !fading_.empty() || !changes_.empty() || !staged_.empty())
+            SyncObjects(scene,assets,dt);
         const auto cancelled = scheduler_.CancelStale(world_);
         if (metrics_) {
             metrics_->dirtyBefore = static_cast<unsigned>(world_.DirtyCount());
@@ -303,7 +400,9 @@ namespace Common {
             if (item.mesh) assets.RemoveMesh(item.mesh);
         }
         renderData_.clear();
-        for (const auto& [c, mesh] : staged_) assets.RemoveMesh(mesh);
+        fading_.clear();
+        dynamicWater_.clear();
+        for (const auto& [c, pending] : staged_) assets.RemoveMesh(pending.mesh);
         staged_.clear();
     }
 
@@ -344,6 +443,9 @@ namespace Common {
         if ((pattern == ChunkPattern::Terrain) != (pattern_ == ChunkPattern::Terrain))
             world_.BeginWorld();
         pattern_ = pattern;
+        changes_.clear();
+        weatherRefresh_=true;
+        resetScene_=true;
         if (pattern != ChunkPattern::Terrain) weather_.Reset();
         if (pattern == ChunkPattern::Terrain) {
             terrain_.Reload(world_);

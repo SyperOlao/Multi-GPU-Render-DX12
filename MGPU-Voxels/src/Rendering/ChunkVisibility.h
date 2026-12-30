@@ -21,6 +21,16 @@ namespace Common {
         return Voxels::Locate(CameraCell(local,origin)).chunk;
     }
 
+    inline Voxels::ChunkCoord StreamingCenter(Voxels::ChunkCoord camera, const Voxels::WorldConfig& config) {
+        // At the world ceiling spend the unused upper layers below the eye
+        // instead. With the default radius the sea stays visible from the sky.
+        const int low=Voxels::ChunkIndex(config.world.minY);
+        const int high=Voxels::ChunkIndex(config.world.maxY);
+        const int radius=config.view.radiusY;
+        camera.y=high-low<=2*radius ? low+(high-low)/2 : std::clamp(camera.y,low+radius,high-radius);
+        return camera;
+    }
+
     inline Vector3 RelativePosition(Voxels::Cell base, Voxels::Cell origin) {
         return {static_cast<float>(std::int64_t(base.x) - origin.x),
                 static_cast<float>(std::int64_t(base.y) - origin.y),

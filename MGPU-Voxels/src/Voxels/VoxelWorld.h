@@ -26,6 +26,8 @@ namespace Voxels {
     class VoxelWorld {
     public:
         VoxelWorld(ChunkCoord first, ChunkCoord last);
+        // Read-only collision region for weather. Omit the meshing queue.
+        VoxelWorld(const VoxelWorld& source, ChunkWindow region);
 
         [[nodiscard]] Cell MinCell() const;
 
@@ -35,7 +37,17 @@ namespace Voxels {
 
         [[nodiscard]] bool IsSolid(Cell global) const { return GetBlock(global) != BlockType::Air; }
 
-        bool SetBlock(Cell global, BlockType type);
+        // Generated water is full. Only partially filled cells need extra storage.
+        static constexpr int FullWater = 32;
+        using WaterLevels = std::map<ChunkCoord,std::map<int,std::uint8_t>>;
+        const WaterLevels& PartialWater() const { return levels_; }
+        int WaterLevel(Cell global) const;
+        // Corner at (x-.5, z-.5). Drop uses 1/128 blocks, as in VoxelWater.hlsl.
+        unsigned WaterDrop(Cell corner) const;
+        double WaterHeight(Cell p, double u, double v) const;
+        bool SetBlock(Cell global, BlockType type, int level = FullWater);
+        // Simulation only swaps air and water. Both expose exactly the same solid faces.
+        bool SetFlow(Cell global, int level);
         bool SetBlock(Cell global, bool solid) {
             return SetBlock(global, solid ? BlockType::Grass : BlockType::Air);
         }
@@ -63,6 +75,9 @@ namespace Voxels {
         }
         void PrioritizeEdit(Cell p);
         void MarkAllDirty();
+        // Keep outgoing horizontal occluders for the duration of a streaming
+        // overlap. Sampling, editing and simulation still stop at Bounds().
+        void KeepSideBorders(bool enabled);
         void TrackDirtyTime(bool enabled) { trackDirtyTime_ = enabled; }
         [[nodiscard]] std::optional<ChunkCoord> NextDirty() const;
         [[nodiscard]] std::size_t DirtyCount() const { return dirty_.size(); }
@@ -71,14 +86,18 @@ namespace Voxels {
     private:
         [[nodiscard]] const VoxelChunk *Find(ChunkCoord c) const;
 
+        bool WriteBlock(Cell global, BlockType type, int level, bool flow);
         void MarkDirty(ChunkCoord c);
         void MarkNeighbors(ChunkCoord c);
         bool CanMesh(ChunkCoord c) const;
         std::uint64_t worldId_ = 1, generation_ = 0;
         std::uint64_t revision_ = 0;
 
-        ChunkCoord first_, last_;
+        ChunkCoord first_{}, last_{};
         std::map<ChunkCoord, ChunkState> chunks_;
+        WaterLevels levels_;
+        bool keepSides_ = false;
+        std::map<ChunkCoord,VoxelChunk> borders_;
         std::deque<ChunkCoord> dirty_;
         // The skipped prefix cannot become ready until loading, bounds or queue order changes.
         mutable std::size_t blockedPrefix_ = 0;

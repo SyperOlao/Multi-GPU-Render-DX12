@@ -130,6 +130,12 @@ float4 PS(VertexOut pin) : SV_Target
     float roughness = matData.Roughness;
     pin.NormalW = normalize(pin.NormalW);
 #ifdef VOXEL
+    // Stable screen-space coverage preserves opaque depth writes during a
+    // transition. The shared PS also handles GPU-built chunks and cutouts.
+    if (objectBuffer.gObjPad0 < 255u) {
+        float noise = frac(52.9829189 * frac(dot(floor(pin.PosView.xy), float2(.06711056,.00583715))));
+        clip(float(objectBuffer.gObjPad0) - 255.0 * noise - .001);
+    }
 #ifdef GRASS_SIDE_TILE
     float4 tile = SampleTerrain(pin);
 #else
@@ -185,15 +191,15 @@ float4 PS(VertexOut pin) : SV_Target
 
 
     litColor.a = diffuseAlbedo.a;
-    return litColor;
-
-    float3 r = reflect(-toEyeW, bumpedNormalW);
-    //float4 reflectionColor = SkyMap.Sample(gsamLinearWrap, r);
-    float3 fresnelFactor = SchlickFresnel(fresnelR0, bumpedNormalW, r);
-    litColor.rgb += shininess * fresnelFactor; // * reflectionColor.rgb;
-
-    //litColor.a = diffuseAlbedo.a;
-
+#ifdef VOXEL
+    // Tie the horizon to the continuous camera position, not the chunk index.
+    float radius = worldBuffer.padding;
+    float distanceXZ = length(pin.PosW.xz - worldBuffer.EyePosW.xz);
+    [branch] if (radius > 0 && distanceXZ > radius-16) {
+        float haze = smoothstep(radius-16, radius+10, distanceXZ);
+        litColor.rgb = lerp(litColor.rgb, SkyMap.SampleLevel(gsamLinearWrap,-toEyeW,0).rgb, haze);
+    }
+#endif
     return litColor;
 }
 

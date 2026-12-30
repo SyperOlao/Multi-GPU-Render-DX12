@@ -9,6 +9,7 @@
 #include "Enums.h"
 #include "Profiling/FrameMetrics.h"
 #include <utility>
+#include <set>
 #include <string>
 #include "Scene/ISceneModule.h"
 #include "Scene/RenderScene.h"
@@ -30,6 +31,7 @@ namespace Common {
     struct ChunkRenderData {
         EntityId entity = 0;
         MeshId mesh = 0;
+        float visibility = 1.f;
     };
 
     class VoxelModule final : public ISceneModule {
@@ -80,7 +82,9 @@ namespace Common {
         void Edit(Voxels::Cell cell, Voxels::BlockType type);
         MeshId StageMesh(VoxelAssets& assets, Voxels::ChunkCoord c);
         void UpdateOrigin(Scene& scene);
-        void SyncObjects(Scene& scene, VoxelAssets& assets);
+        void SyncObjects(Scene& scene, VoxelAssets& assets, float dt);
+        void PublishChunk(Scene& scene, VoxelAssets& assets, Voxels::ChunkCoord c, ChunkRenderData& item);
+        void RetireChunks(Scene& scene, VoxelAssets& assets);
         void UpdateShadows(Scene& scene) const;
         void UpdateWindow(Scene& scene);
         int radius_;
@@ -97,7 +101,12 @@ namespace Common {
         VoxelTimings timings_;
         Profiling::FrameMetrics* metrics_ = nullptr;
         std::map<Voxels::ChunkCoord, ChunkRenderData> renderData_;
-        std::map<Voxels::ChunkCoord, MeshId> staged_;
+        struct StagedMesh { MeshId mesh = 0; Voxels::ChunkTicket ticket{}; };
+        std::map<Voxels::ChunkCoord, StagedMesh> staged_;
+        std::set<Voxels::ChunkCoord> fading_, dynamicWater_;
+        std::vector<Voxels::Cell> changes_;
+        bool weatherRefresh_ = true;
+        bool resetScene_ = true;
         MeshingMode mode_;
         bool gpuMeshing_ = false;
         Voxels::BlockType selected_ = Voxels::BlockType::Grass;

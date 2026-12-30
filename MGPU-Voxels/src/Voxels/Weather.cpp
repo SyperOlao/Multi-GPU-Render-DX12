@@ -59,28 +59,104 @@ namespace Voxels {
         return &columns_[x*depth_+z];
     }
 
-    void Weather::Publish(const VoxelWorld& world,const TerrainStream& terrain) {
+    float Weather::Surface(Vec p, const Column& column) const {
+        if (column.material!=BlockType::Water || snapshot_->PartialWater().empty()) return column.top+.5f;
+        const int x = int(std::floor(p.x+.5f)), z = int(std::floor(p.z+.5f));
+        return column.top-.5f + float(snapshot_->WaterHeight({origin_.x+x,column.top,origin_.z+z},
+                                                            p.x+.5f-x,p.z+.5f-z));
+    }
+
+    void Weather::PublishChanges(const VoxelWorld& world,const TerrainStream& terrain,
+                               const std::vector<Cell>& changes) {
+        // The procedural climate and obstacles above the window have not
+        // changed. Refresh edited columns for solid blocks and fluid alike.
+        std::set<std::pair<int,int>> owners;
+        for (Cell p : changes) {
+            if (!At(p.x,p.z)) continue;
+            const auto type = world.GetBlock(p);
+            if (!snapshot_->SetBlock(p,type,world.WaterLevel(p))) continue;
+            auto& col = *At(p.x,p.z);
+            if (p.y < col.top) continue;
+            col.top = p.y;
+            col.material = type;
+            while (col.material==BlockType::Air && col.top>floor_)
+                col.material = world.GetBlock({p.x,--col.top,p.z});
+            if (col.material==BlockType::Air) col.top = floor_-1;
+            if (!terrain.Columns(Locate(p).chunk)) col.ground = col.top;
+            if (!options_.waterfalls) continue;
+            // A spring in the next chunk can land on this column.
+            for (int d : {-1,0,1}) {
+                owners.emplace(ChunkIndex(p.x+d),ChunkIndex(p.z));
+                owners.emplace(ChunkIndex(p.x),ChunkIndex(p.z+d));
+            }
+        }
+        if (owners.empty()) return;
+        falls_.erase(std::remove_if(falls_.begin(),falls_.end(),[&](const Waterfall& f) {
+            return owners.count({ChunkIndex(f.source.x),ChunkIndex(f.source.z)})!=0;
+        }),falls_.end());
+        for (const auto& [cx,cz] : owners)
+            if (At(cx*VoxelChunk::Size,cz*VoxelChunk::Size)) FindFall(cx,cz);
+    }
+
+    void Weather::Publish(const VoxelWorld& world,const TerrainStream& terrain,
+                          const std::vector<Cell>& changes, bool streaming) {
         const auto& w = terrain.Config().world;
         if (!options_.Enabled() || terrain.Config().stage6) { Reset(); return; }
-        if (snapshot_ && !(world_ == w)) Reset();
+        if (snapshot_ && (!(world_ == w) || snapshot_->WorldId()!=world.WorldId())) Reset();
+        constexpr int n = VoxelChunk::Size;
+        auto bounds=world.Bounds();
+        if (streaming) {
+            // Spray is culled beyond 50 blocks. Even at the edge of the
+            // camera chunk four neighbors cover all collisions and springs.
+            const int trimX=std::max(0,(bounds.last.x-bounds.first.x)/2-4);
+            const int trimZ=std::max(0,(bounds.last.z-bounds.first.z)/2-4);
+            bounds.first.x+=trimX; bounds.last.x-=trimX;
+            bounds.first.z+=trimZ; bounds.last.z-=trimZ;
+        }
+        if (snapshot_ && !changes.empty() && snapshot_->Bounds()==bounds) {
+            PublishChanges(world,terrain,changes);
+            return;
+        }
         if (!snapshot_) rng_.seed(w.seed ^ 0xacf9476du);
         world_ = w;
-        const auto low = world.MinCell(), high = world.EndCell();
+        const auto low = FirstCell(bounds.first);
+        const auto high = FirstCell({bounds.last.x+1,bounds.last.y+1,bounds.last.z+1});
         const Cell next{low.x,0,low.z};
         for (auto& p : particles_) p.p += Offset(origin_,next);
+
+        const auto previous=origin_;
+        const int oldDepth=depth_;
+        const bool overlap=snapshot_ && snapshot_->Bounds().first.y==bounds.first.y &&
+            snapshot_->Bounds().last.y==bounds.last.y && !(snapshot_->Bounds()==bounds);
+        auto oldColumns=std::move(columns_);
+        std::set<std::pair<int,int>> changed;
         origin_ = next;
-        snapshot_ = world;
         width_ = high.x-low.x;
         depth_ = high.z-low.z;
         floor_ = std::max(low.y,w.minY);
         ceiling_ = std::min(high.y-1,w.maxY);
         columns_.assign(width_*depth_,{floor_-1,floor_-1,BlockType::Air,128,128,true});
-        constexpr int n = VoxelChunk::Size;
-        const auto bounds = world.Bounds();
         // Inspect only the highest non-empty layer of each column and skip
         // uniform air chunks. Mesh publication, not every tick, updates roofs.
         for (int cx=bounds.first.x; cx<=bounds.last.x; ++cx)
             for (int cz=bounds.first.z; cz<=bounds.last.z; ++cz) {
+                // Reuse a column only when every layer is still the exact
+                // same resident terrain. A changed fractional level can also
+                // start or stop a spring without changing block IDs.
+                bool reuse=overlap && snapshot_->Bounds().Contains({cx,bounds.first.y,cz});
+                for (int y=bounds.first.y;reuse && y<=bounds.last.y;++y) {
+                    const ChunkCoord c{cx,y,cz};
+                    const auto& a=world.Chunks().at(c);
+                    const auto& b=snapshot_->Chunks().at(c);
+                    reuse=a.generation==b.generation && !a.loading && !b.loading && a.blocks==b.blocks &&
+                          !world.PartialWater().count(c) && !snapshot_->PartialWater().count(c);
+                }
+                if (reuse) {
+                    for (int x=cx*n;x<(cx+1)*n;++x)
+                        std::copy_n(&oldColumns[(x-previous.x)*oldDepth+(cz*n-previous.z)],n,At(x,cz*n));
+                    continue;
+                }
+                if (overlap) changed.emplace(cx,cz);
                 const auto tile = terrain.Columns({cx,0,cz});
                 for (int cy=bounds.last.y; cy>=bounds.first.y; --cy) {
                     const auto& chunk = world.Chunks().at({cx,cy,cz});
@@ -116,48 +192,72 @@ namespace Voxels {
             }
         for (const auto cell : terrain.ObstaclesAbove(bounds))
             At(cell.x,cell.z)->known = false;
-        FindFalls();
+        const auto oldBounds=snapshot_ ? snapshot_->Bounds() : bounds;
+        snapshot_.emplace(world,bounds);
+        if (!overlap || !options_.waterfalls) {
+            FindFalls();
+            return;
+        }
+        // Springs can cross a single horizontal cell. Refresh both sides of
+        // new strips as well as former owners whose landing just unloaded.
+        const auto refresh = [&](int x,int z) {
+            if (changed.count({x,z})) return true;
+            for (int d : {-1,1}) {
+                for (auto c : {ChunkCoord{x+d,bounds.first.y,z},ChunkCoord{x,bounds.first.y,z+d}})
+                    if (changed.count({c.x,c.z}) || oldBounds.Contains(c)!=bounds.Contains(c)) return true;
+            }
+            return false;
+        };
+        falls_.erase(std::remove_if(falls_.begin(),falls_.end(),[&](const Waterfall& f) {
+            return !At(f.source.x,f.source.z) || refresh(ChunkIndex(f.source.x),ChunkIndex(f.source.z));
+        }),falls_.end());
+        for (int x=bounds.first.x;x<=bounds.last.x;++x)
+            for (int z=bounds.first.z;z<=bounds.last.z;++z)
+                if (refresh(x,z)) FindFall(x,z);
     }
 
     void Weather::FindFalls() {
         falls_.clear();
         if (!options_.waterfalls) return;
+        const auto bounds = snapshot_->Bounds();
+        for (int cx=bounds.first.x;cx<=bounds.last.x;++cx)
+            for (int cz=bounds.first.z;cz<=bounds.last.z;++cz) FindFall(cx,cz);
+    }
+
+    void Weather::FindFall(int cx, int cz) {
         // Anchor a natural spring to a generated ledge, one per owner chunk.
         // Changes to the landing column shorten the same fall instead of
         // choosing a different random spring. Raised water is a manual source.
-        const auto bounds = snapshot_->Bounds();
         constexpr int n = VoxelChunk::Size;
         constexpr int directions[][2] = {{1,0},{-1,0},{0,1},{0,-1}};
-        for (int cx=bounds.first.x;cx<=bounds.last.x;++cx)
-            for (int cz=bounds.first.z;cz<=bounds.last.z;++cz) {
-                std::optional<Waterfall> best;
-                unsigned score = 0;
-                for (int i=0;i<n;++i) for (int j=0;j<n;++j) {
-                    const int x=cx*n+i, z=cz*n+j;
-                    const auto& a = *At(x,z);
-                    if (!a.known || a.top<floor_ || a.material==BlockType::Leaves || a.material==BlockType::Wood)
-                        continue;
-                    const bool manual = a.material==BlockType::Water && a.top>world_.seaLevel;
-                    if (!manual && (a.top!=a.ground || a.material==BlockType::Water)) continue;
-                    for (const auto& d : directions) {
-                        const int u = x+d[0], v = z+d[1];
-                        const auto b = At(u,v);
-                        if (!b || !b->known || b->top<floor_) continue;
-                        const int drop = a.top-b->ground;
-                        if (drop<(manual ? 2 : 4)) continue;
-                        const auto hash = world_.Sample(NoiseDomain::Springs,x,d[0]+2*d[1],z);
-                        // Prefer tall cliffs over a pool. Dry ledges get fewer springs.
-                        const bool pool = b->ground==world_.seaLevel && world_.HasWater();
-                        if (!manual && !pool && hash%11!=0) continue;
-                        const unsigned priority = (manual ? 1u<<30 : 0u) + (pool ? 1u<<29 : 0u)
-                            + unsigned(std::min(32,drop))*4096 + (hash & 16383u);
-                        if (priority<=score) continue;
-                        score = priority;
-                        best = Waterfall{{x,a.top,z},{u,b->top,v},b->material};
-                    }
-                }
-                if (best && best->Drop()>0) falls_.push_back(*best);
+        std::optional<Waterfall> best;
+        unsigned score = 0;
+        for (int i=0;i<n;++i) for (int j=0;j<n;++j) {
+            const int x=cx*n+i, z=cz*n+j;
+            const auto& a = *At(x,z);
+            if (!a.known || a.top<floor_ || a.material==BlockType::Leaves || a.material==BlockType::Wood)
+                continue;
+            const bool manual = a.material==BlockType::Water && a.top>world_.seaLevel &&
+                                snapshot_->WaterLevel({x,a.top,z})==VoxelWorld::FullWater;
+            if (!manual && (a.top!=a.ground || a.material==BlockType::Water)) continue;
+            for (const auto& d : directions) {
+                const int u = x+d[0], v = z+d[1];
+                const auto b = At(u,v);
+                if (!b || !b->known || b->top<floor_) continue;
+                const int drop = a.top-b->ground;
+                if (drop<(manual ? 2 : 4)) continue;
+                const auto hash = world_.Sample(NoiseDomain::Springs,x,d[0]+2*d[1],z);
+                // Prefer tall cliffs over a pool. Dry ledges get fewer springs.
+                const bool pool = b->ground==world_.seaLevel && world_.HasWater();
+                if (!manual && !pool && hash%11!=0) continue;
+                const unsigned priority = (manual ? 1u<<30 : 0u) + (pool ? 1u<<29 : 0u)
+                    + unsigned(std::min(32,drop))*4096 + (hash & 16383u);
+                if (priority<=score) continue;
+                score = priority;
+                best = Waterfall{{x,a.top,z},{u,b->top,v},b->material};
             }
+        }
+        if (best && best->Drop()>0) falls_.push_back(*best);
     }
 
     void Weather::Emit(Particle p) {
@@ -221,9 +321,11 @@ namespace Voxels {
         for (const auto& f : falls_) {
             const auto impact = Offset(f.impact,origin_);
             if (Horizontal(impact-eye)>48*48 || ++active>MaxFalls) continue;
-            if (ticks_%3==0)
-                Splash(impact+Vec{.64f*Random()-.32f,.525f,.64f*Random()-.32f},
-                       f.target==BlockType::Water,f.Drop());
+            if (ticks_%3==0) {
+                auto contact = impact+Vec{.64f*Random()-.32f,0,.64f*Random()-.32f};
+                contact.y = Surface(contact,*Below(contact))+.025f;
+                Splash(contact,f.target==BlockType::Water,f.Drop());
+            }
         }
 
         // Test the whole swept segment, including when a step crosses a voxel.
@@ -231,10 +333,12 @@ namespace Voxels {
             p.age += Dt;
             if (p.age>=p.life || Horizontal(p.p-eye)>(p.waterfall ? 50*50 : 30*30)) return true;
             const auto c = Below(p.p);
-            if (!c || !c->known || (Falling(p.kind) && p.p.y<=c->top+.5f)) return true;
+            if (!c || !c->known) return true;
+            const float topY = p.p.y>c->top+.55f ? c->top+.5f : Surface(p.p,*c);
+            if (Falling(p.kind) && p.p.y<=topY) return true;
             if (p.kind==Kind::Foam || p.kind==Kind::Ring)
-                return c->material!=BlockType::Water || std::abs(c->top+.5f-p.p.y)>.05f;
-            if (p.kind==Kind::Melt) return c->top+.5f>p.p.y;
+                return c->material!=BlockType::Water || std::abs(topY-p.p.y)>.05f;
+            if (p.kind==Kind::Melt) return topY>p.p.y;
             if (p.kind==Kind::Spray) p.velocity.y -= 19.f*Dt;
             else {
                 const float flutter = p.kind==Kind::Snow ? .65f : 0.f;
@@ -246,7 +350,11 @@ namespace Voxels {
             if (auto hit = TraceMotion(*snapshot_,origin_,p.p,delta)) {
                 if (hit->type==BlockType::Air || p.kind==Kind::Spray) return true;
                 const Vec q=p.p+delta*hit->fraction;
-                const bool top = std::abs(q.y-hit->cell.y-.5f)<.001f;
+                const float surface = hit->type==BlockType::Water
+                    ? hit->cell.y-.5f + float(snapshot_->WaterHeight(hit->cell,
+                        q.x+.5f-(hit->cell.x-origin_.x),q.z+.5f-(hit->cell.z-origin_.z)))
+                    : hit->cell.y+.5f;
+                const bool top = std::abs(q.y-surface)<.001f;
                 const auto contact = q+(top ? Vec{0,.018f,0} : -delta*.02f);
                 if (p.kind==Kind::Snow)
                     Emit({contact,{},0,.30f,p.size,p.phase,Kind::Melt,false});
@@ -256,7 +364,7 @@ namespace Voxels {
             p.p+=delta;
             const auto next = Below(p.p);
             return !next || !next->known || p.p.y<floor_-.5f ||
-                   (Falling(p.kind) && p.p.y<=next->top+.5f);
+                   (Falling(p.kind) && p.p.y<=next->top+.5f && p.p.y<=Surface(p.p,*next));
         };
         size_t alive = 0;
         for (auto& p : particles_) {
@@ -283,7 +391,7 @@ namespace Voxels {
             if (Horizontal(impact-eye)>48*48 || ++active>MaxFalls) continue;
             const Vec outward{impact.x-start.x,0,impact.z-start.z};
             const Vec across{outward.z,0,-outward.x};
-            const float length = f.Drop()+.5f;
+            const float length = start.y+1.f-Surface(impact,*Below(impact));
             const int segments = std::min(int(MaxSegments),int(std::ceil(length*2)));
             // A rounded lip joins a vertical sheet. Adjacent spans share the
             // exact same edge. Sort short spans individually with water.

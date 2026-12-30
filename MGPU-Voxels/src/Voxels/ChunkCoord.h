@@ -9,6 +9,13 @@
 namespace Voxels {
     struct Cell {
         int x, y, z;
+
+        bool operator==(const Cell& other) const {
+            return x == other.x && y == other.y && z == other.z;
+        }
+        bool operator<(const Cell& other) const {
+            return std::tie(x,y,z) < std::tie(other.x,other.y,other.z);
+        }
     };
     struct ChunkCoord {
         int x, y, z;
@@ -54,6 +61,17 @@ namespace Voxels {
     inline Cell FirstCell(const ChunkCoord c) {
         constexpr int n = VoxelChunk::Size;
         return {c.x * n, c.y * n, c.z * n};
+    }
+
+    inline int CellIndex(Cell local) {
+        constexpr int n = VoxelChunk::Size;
+        return (local.x*n + local.y)*n + local.z;
+    }
+
+    inline Cell GlobalCell(ChunkCoord c, int index) {
+        constexpr int n = VoxelChunk::Size;
+        const auto base = FirstCell(c);
+        return {base.x+index/(n*n), base.y+index/n%n, base.z+index%n};
     }
 
     inline BlockAddress Locate(const Cell global) {

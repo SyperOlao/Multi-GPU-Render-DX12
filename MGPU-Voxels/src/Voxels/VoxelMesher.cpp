@@ -147,6 +147,33 @@ namespace Voxels {
                (face<<20) | (unsigned(Tile::Water)<<23);
     }
 
+    // A flow tick updates the transparent instance stream only. Generate the
+    // same packed rectangles without expanding or uploading any solid geometry.
+    std::vector<unsigned> VoxelMesher::BuildWater(const ChunkNeighbors& chunk) {
+        if (!chunk.center.HasWater()) return {};
+        Row faces[6][N][N]{};
+        for (int x=0;x<N;++x) for (int y=0;y<N;++y) for (int z=0;z<N;++z) {
+            if (chunk.center.GetBlock(x,y,z)!=BlockType::Water) continue;
+            const auto open = [&](int a,int b,int c) { return chunk.GetBlock(a,b,c)==BlockType::Air; };
+            if (open(x-1,y,z)) faces[0][x][y] |= Row(1u<<z);
+            if (open(x+1,y,z)) faces[1][x][y] |= Row(1u<<z);
+            if (open(x,y-1,z)) faces[2][y][z] |= Row(1u<<x);
+            if (open(x,y+1,z)) faces[3][y][z] |= Row(1u<<x);
+            if (open(x,y,z-1)) faces[4][z][y] |= Row(1u<<x);
+            if (open(x,y,z+1)) faces[5][z][y] |= Row(1u<<x);
+        }
+        std::vector<QuadRegion> rectangles;
+        for (int face=0;face<6;++face)
+            for (int i=0;i<N;++i)
+                MergeRows(rectangles,FacePlanes[face/2],i,face,faces[face][i]);
+        std::vector<unsigned> result;
+        result.reserve(rectangles.size());
+        for (const auto& r : rectangles)
+            result.push_back(r.u | (r.v<<4) | (r.slice<<8) | ((r.width-1)<<12) |
+                             ((r.height-1)<<16) | (r.key<<20) | (unsigned(Tile::Water)<<23));
+        return result;
+    }
+
     SurfaceRanges SurfaceRanges::Partition(GeometryGenerator::MeshData& mesh) {
         SurfaceRanges result;
         const auto count = static_cast<unsigned>(mesh.Indices32.size()/6);

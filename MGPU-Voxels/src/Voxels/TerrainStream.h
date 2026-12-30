@@ -1,7 +1,10 @@
 #pragma once
 #include "GenerationQueue.h"
 #include <chrono>
+#include <deque>
 #include <map>
+#include <set>
+#include <unordered_set>
 #include <vector>
 
 namespace Voxels {
@@ -19,6 +22,8 @@ namespace Voxels {
             // A decoded delta has already been checked before publication.
             // Only a new edit to a loading chunk needs a fallback generation.
             bool pending = false;
+            // Zero encodes a regular block (including full water).
+            std::uint8_t waterLevel = 0;
         };
         using Changes = std::map<ChunkCoord, std::map<int, Change>>;
         static constexpr unsigned StartsPerFrame = 12;
@@ -39,7 +44,13 @@ namespace Voxels {
         CellSample Sample(const VoxelWorld& world, Cell p) const;
         void Open(VoxelWorld& world, const WorldConfig& config);
         bool Edit(VoxelWorld& world, Cell p, BlockType type);
-        void ClearEdits() { if (edits_.erase(config_.SaveKey())) ++revision_; }
+        static constexpr double WaterStep = 1.0/20;
+        bool UpdateWater(VoxelWorld& world, double seconds, bool paused = false,
+                         std::vector<Cell>* changedCells = nullptr);
+        void ClearEdits() {
+            ResetWater();
+            if (edits_.erase(config_.SaveKey())) ++revision_;
+        }
         const Changes& Edits() const;
         void RestoreEdits(const WorldConfig& config, Changes edits);
         void UpdateView(const WorldConfig& config);
@@ -72,6 +83,21 @@ namespace Voxels {
         void RequestChunk(const VoxelWorld& world, ChunkCoord c);
         unsigned Resize(VoxelWorld& world, ChunkWindow active, ChunkWindow outer);
         GenerationQueue::Job Snapshot(const Request& request) const;
+        bool ApplyEdit(VoxelWorld& world, Cell p, BlockType type, int level, bool manual);
+        void RestoreWater(VoxelWorld& world, ChunkCoord c);
+        void ResetWater();
+        void WakeWater(const VoxelWorld& world, Cell p);
+        bool TickWater(VoxelWorld& world, std::vector<Cell>* changedCells);
+
+        struct CellHash {
+            std::size_t operator()(Cell p) const {
+                return std::uint32_t(p.x)*73856093u ^ std::uint32_t(p.y)*19349663u ^ std::uint32_t(p.z)*83492791u;
+            }
+        };
+        std::deque<Cell> activeWater_;
+        std::unordered_set<Cell,CellHash> queuedWater_;
+        double waterTime_ = 0;
+        unsigned waterTick_ = 0;
 
         WorldConfig config_;
         std::map<std::pair<unsigned,WorldSettings>, Changes> edits_;

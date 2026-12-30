@@ -160,7 +160,33 @@ namespace VoxelTest {
             Check(recent.Config().slot==twin.slot && recent.TakeEdits().size()==1 &&
                   original.TakeEdits().empty(),"Cross-slot leak");
         }
+        {
+            auto liquid=cfg;
+            liquid.slot=33;
+            TerrainStream stream(liquid);
+            const ChunkCoord first{center.x-1,center.y,center.z-1};
+            VoxelWorld world{first,center};
+            stream.Reload(world);
+            FinishGeneration(stream,world);
+            Check(stream.Edit(world,Lake,Type::Air) && stream.UpdateWater(world,TerrainStream::WaterStep),
+                  "No lake flow for save test");
+            const int level=world.WaterLevel(Lake);
+            Check(level>0 && level<VoxelWorld::FullWater,"Expected partial water on generated water");
+            WorldSave writer(root,liquid,false);
+            Check(writer.Flush(stream,camera),"Failed to save partial water");
+            const auto path=root/WorldSave::Id(liquid)/"world.vxl";
+            Check(ReadFileBytes(path)[4]==2,"Missing water format version");
+            WorldSave reader(root,liquid,false);
+            TerrainStream restored(liquid);
+            restored.RestoreEdits(liquid,reader.TakeEdits());
+            VoxelWorld loaded{first,center};
+            restored.Reload(loaded);
+            FinishGeneration(restored,loaded);
+            Check(loaded.PartialWater()==world.PartialWater() && loaded.WaterLevel(Lake)==level,
+                  "Restart lost water levels matching the base material");
+        }
         const auto good=ReadFileBytes(file);
+        Check(good[4]==1,"Unnecessary migration of original save");
         auto changed=good;
         changed[changed.size()/2]^=1;
         for (const auto& data : {good.substr(0,7),good.substr(0,good.size()-2),changed}) {
@@ -170,7 +196,7 @@ namespace VoxelTest {
         }
         // A well-checksummed but unsupported format must still be refused.
         auto future=good;
-        future[4]=2;
+        future[4]=3;
         unsigned crc=~0u;
         for (size_t i=0;i<future.size()-4;++i) {
             crc^=static_cast<unsigned char>(future[i]);

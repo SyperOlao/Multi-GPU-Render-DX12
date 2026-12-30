@@ -23,6 +23,7 @@ namespace Common {
         void RemoveObject(EntityId id);
 
         void SetRenderable(EntityId id, RenderableDesc desc);
+        void SetVisibility(EntityId id, float visibility) { objects_.at(id).renderable->visibility = visibility; }
 
         void SetActiveCamera(EntityId id);
 

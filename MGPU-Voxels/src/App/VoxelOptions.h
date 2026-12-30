@@ -1,6 +1,7 @@
 #pragma once
 #include "Enums.h"
 #include "Voxels/WorldSettings.h"
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 
@@ -17,10 +18,12 @@ namespace Common {
             options.config.weather.waterfalls = true;
             std::istringstream args(commandLine);
             bool suppliedSeed = false;
+            std::optional<bool> gpu;
             for (std::string arg; args >> arg;) {
                 if (arg == "--benchmark") options.benchmarkRadius = 1;
                 else if (arg == "--benchmark-large") options.benchmarkRadius = 3;
-                else if (arg == "--gpu") options.gpu = true;
+                else if (arg == "--gpu") gpu = true;
+                else if (arg == "--cpu") gpu = false;
                 else if (arg == "--culling") options.mode = MeshingMode::Culling;
                 else if (arg == "--stage6") options.config.stage6 = true;
                 else if (arg == "--no-waterfalls") {
@@ -55,6 +58,9 @@ namespace Common {
                 }
             }
             if (options.benchmarkRadius) options.config.stage6 = true;
+            // The interactive world streams many short-lived chunk meshes.
+            // Keep the historical CPU baseline for Stage 6 and benchmarks.
+            options.gpu = gpu.value_or(!options.config.stage6);
             if (options.config.stage6) options.config.weather = {};
             if (options.config.stage6 && !options.resume)
                 throw std::invalid_argument("Stage 6 and benchmarks use seed 17 without saves. Remove --seed and --slot.");

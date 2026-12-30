@@ -14,7 +14,7 @@
 #ifndef MGPU_VOXELS_RENDERSCENE_H
 #define MGPU_VOXELS_RENDERSCENE_H
 
-namespace Voxels { struct SurfaceTile; struct WeatherSprite; }
+namespace Voxels { struct SurfaceTile; struct WeatherSprite; struct WaterFace; }
 
 namespace Common {
     using EntityId = std::uint64_t;
@@ -27,6 +27,8 @@ namespace Common {
         bool castsShadow = true;
         bool writesNormals = true;
         std::shared_ptr<const Voxels::SurfaceTile> surface;
+        std::shared_ptr<const std::vector<Voxels::WaterFace>> shapedWater;
+        float visibility = 1.f;
     };
 
     struct RenderItem {
@@ -50,6 +52,7 @@ namespace Common {
         bool hasShadowLight = false;
         DirectX::BoundingSphere shadowBounds{};
         std::vector<RenderItem> items;
+        float terrainRadius = 0.f;
         // Consumed by PrepareFrame before the next simulation step.
         const std::vector<Voxels::WeatherSprite>* weather = nullptr;
 

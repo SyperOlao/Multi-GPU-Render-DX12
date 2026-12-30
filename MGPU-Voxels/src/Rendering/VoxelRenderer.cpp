@@ -59,10 +59,10 @@ void VoxelRenderer::PrepareObjects(FrameResource& frame, const RenderScene& scen
         auto version = assets.ResolveMesh(desc.mesh);
         const auto& model = version.model;
         const auto* ranges = version.ranges.get();
-        if (!model && !version.indirect && (!ranges || ranges->water.empty()))
-            continue;
+        const bool hasWater=desc.shapedWater ? !desc.shapedWater->empty() : ranges && !ranges->water.empty();
+        if (!model && !version.indirect && !hasWater) continue;
 
-        const bool voxel = version.layout == MeshLayout::VoxelQuads;
+        const bool voxel = version.layout == MeshLayout::VoxelQuads || hasWater;
         const bool inView = !voxel || ChunkVisible(frustum, item.world);
         if (!inView && (!desc.castsShadow || !scene.hasShadowLight)) continue;
         if (voxel && inView) {
@@ -70,18 +70,22 @@ void VoxelRenderer::PrepareObjects(FrameResource& frame, const RenderScene& scen
             ++frame.mainChunks;
             frame.mainQuads += version.quads;
             // Maps show the original ground even below the water line.
-            if (ranges && !frame.showColumns) {
-                for (const auto word : ranges->water) {
-                    Voxels::WaterQuad quad{item.world.Translation(),word};
+            if (hasWater && !frame.showColumns) {
+                const auto addWater = [&](Voxels::WaterFace face) {
+                    Voxels::WaterQuad quad{item.world.Translation(),face.word,face.drops,desc.visibility};
                     const float depth = Vector3::Transform(quad.Center(),scene.camera->view).z;
                     water.push_back({quad,depth});
-                }
+                };
+                if (desc.shapedWater) {
+                    for (auto face : *desc.shapedWater) addWater(face);
+                } else for (auto word : ranges->water) addWater({word});
             }
         }
         if (!model && !version.indirect) continue;
         ObjectConstants data{};
         data.World = (model ? item.world * model->scaleMatrix : item.world).Transpose();
         data.TextureTransform = item.textureTransform.Transpose();
+        data.gObjPad0 = UINT(desc.visibility*255.f+.5f);
         const UINT count = model ? static_cast<UINT>(model->GetMeshesCount()) : 1;
         for (UINT i = 0; i < count; ++i) {
             if (desc.materialOverride)
@@ -200,6 +204,8 @@ void VoxelRenderer::PrepareFrame(FrameResource& frame, const RenderScene& scene,
                          targets_.viewport.Width, targets_.viewport.Height);
     pass.ShadowTransform = shadowTransform.Transpose();
     pass.debugMap = static_cast<float>(debug.view);
+    // WorldData.padding in the common HLSL layout is unused by voxel passes.
+    pass.SsaaMultilpier = scene.terrainRadius;
     pass.TotalTime = timer.TotalTime();
     pass.DeltaTime = timer.DeltaTime();
     pass.AmbientLight = Vector4(0.25f, 0.25f, 0.35f, 1);

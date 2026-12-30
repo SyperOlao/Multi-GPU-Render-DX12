@@ -292,6 +292,12 @@ namespace {
 
     void TestBinary() {
         auto compare = [](const ChunkNeighbors& neighbors) {
+            auto solid = VoxelMesher::BuildBinaryGreedy(neighbors);
+            auto water = SurfaceRanges::Partition(solid).water;
+            auto dynamic = VoxelMesher::BuildWater(neighbors);
+            std::sort(water.begin(),water.end());
+            std::sort(dynamic.begin(),dynamic.end());
+            Check(water==dynamic,"Dynamic and static water surfaces differ");
             const auto greedy = VoxelMesher::BuildGreedyMeshing(neighbors);
             const auto expected = Faces(greedy, neighbors.center);
             Check(expected == Faces(VoxelMesher::BuildCulling(neighbors), neighbors.center), "Culling differs");
@@ -320,6 +326,12 @@ namespace {
     }
 
     void TestVisibility() {
+        const auto config=Common::VoxelOptions::Parse("--seed 17").config;
+        const auto sky=Common::StreamingCenter({-3,40,9},config);
+        const auto floor=Common::StreamingCenter({-3,-40,9},config);
+        Check(sky.x==-3 && sky.z==9 && sky.y-config.view.radiusY<=ChunkIndex(config.world.seaLevel)
+              && sky.y+config.view.radiusY==ChunkIndex(config.world.maxY)
+              && floor.y-config.view.radiusY==ChunkIndex(config.world.minY),"Clipped flight window");
         Common::CameraView camera{};
         camera.view = Matrix::Identity;
         camera.projection = DirectX::XMMatrixPerspectiveFovLH(DirectX::XM_PIDIV2, 1, 1, 100);
@@ -351,6 +363,24 @@ namespace {
         FinishGeneration(stream,world);
         Check(!world.IsSolid({-1,0,2}) && world.IsSolid({-1,0,3}), "Edit lost after reloading");
         Check(world.Revision({-1,0,0}) > old, "Reused version after reloading");
+
+        VoxelWorld moving{{-1,0,0},{1,0,0}};
+        moving.KeepSideBorders(true);
+        moving.SetBlock({-1,2,1},Type::Stone);
+        moving.SetBlock({0,2,1},Type::Stone);
+        Drain(moving);
+        const auto center=moving.Version({});
+        moving.Resize({0,0,0},{2,0,0});
+        Check(moving.Version({})==center && moving.GetBlock({-1,2,1})==Type::Air &&
+              moving.Neighbors({}).GetBlock(-1,2,1)==Type::Stone,
+              "Outgoing occluder leaked into gameplay or forced a remesh");
+        moving.Resize({-1,0,0},{1,0,0});
+        Check(moving.Version({})==center && moving.GetBlock({-1,2,1})==Type::Stone,
+              "Reentering the border invalidated a matching seam");
+        moving.Resize({0,0,0},{2,0,0});
+        moving.KeepSideBorders(false);
+        Check(!(moving.Version({})==center) && moving.Neighbors({}).GetBlock(-1,2,1)==Type::Air,
+              "Returning to fixed bounds retained a hidden face");
         for (int x : {-50, 80, -1, 0, 1, -1}) {
             stream.Move(world, {x,0,-1}, {x+2,0,1});
             FinishGeneration(stream,world);
@@ -555,6 +585,9 @@ namespace {
         Check(VoxelOptions::Parse("--seed 0").config.world.seed == 0, "Zero seed lost");
         Check(!VoxelOptions::Parse("--seed random").config.stage6, "Random seed selected legacy mode");
         Check(VoxelOptions::Parse("--benchmark-large --gpu --culling").config.stage6, "Benchmark profile");
+        Check(VoxelOptions::Parse("").gpu && !VoxelOptions::Parse("--cpu").gpu &&
+              !VoxelOptions::Parse("--benchmark").gpu && VoxelOptions::Parse("--benchmark --gpu").gpu &&
+              !VoxelOptions::Parse("--stage6").gpu, "Mesher defaults or override");
         Check(VoxelOptions::Parse("--stage6").config.stage6 && !VoxelOptions::Parse("").config.stage6, "Profiles");
         WorldConfig bad;
         bad.world.generatorVersion = WorldSettings::WaterVersion + 1;
@@ -1165,11 +1198,141 @@ namespace {
         Check(stream.Edit(world,Lake,Type::Air), "Remove water");
         visit({40,0,-60});
         visit(Locate(Lake).chunk);
-        Check(!world.IsSolid(Lake) && world.GetBlock({-49,7,32})==Type::Water, "Static water refilled");
+        Check(!world.IsSolid(Lake) && world.GetBlock({-49,7,32})==Type::Water, "Generation ran physics early");
+        Check(stream.UpdateWater(world,TerrainStream::WaterStep) && world.WaterLevel(Lake)>0,
+              "Lake did not refill the hole across the chunk boundary");
         stream.ClearEdits();
         stream.Reload(world);
         FinishGeneration(stream,world);
         Check(world.GetBlock(Lake)==Type::Water, "Lake reset failed");
+    }
+
+    void TestWaterFlow() {
+        constexpr int full = VoxelWorld::FullWater;
+        constexpr double dt = TerrainStream::WaterStep;
+        TerrainStream stream;
+        VoxelWorld world{{0,0,0},{1,0,0}};
+        const Cell left{15,1,8}, right{16,1,8};
+        for (int x : {15,16}) {
+            world.SetBlock({x,0,8},Type::Stone);
+            for (int z : {7,9}) world.SetBlock({x,1,z},Type::Stone);
+        }
+        for (int x : {14,16,17}) world.SetBlock({x,1,8},Type::Stone);
+        Check(stream.Edit(world,{15,4,8},Type::Water),"Cannot pour water");
+        Check(!stream.UpdateWater(world,dt/2) && world.WaterLevel({15,4,8})==full,"Early water tick");
+        Check(stream.UpdateWater(world,dt/2) && world.WaterLevel({15,3,8})==full &&
+              !world.WaterLevel({15,4,8}) && !world.WaterLevel(left),"Gravity skipped a cell");
+        Check(stream.UpdateWater(world,dt*2) && world.WaterLevel(left)==full,"Drop missed the floor");
+        Check(!stream.UpdateWater(world,dt) && world.GetBlock(right)==Type::Stone,"Dam leaked");
+        Check(stream.Edit(world,right,Type::Air),"Opening dam failed");
+        Check(!stream.UpdateWater(world,dt,true) && !world.WaterLevel(right),"Invalidated unpublished mesh");
+        Check(stream.UpdateWater(world,dt) && world.WaterLevel(left)==full/2 &&
+              world.WaterLevel(right)==full/2,"Two cells failed to equalize across seam");
+        const auto revision = stream.Revision();
+        Check(!stream.UpdateWater(world,dt) && stream.Revision()==revision,"Resting water kept editing terrain");
+        const auto above = Raycast(world,{15,1.25f,8},{1,0,0});
+        const auto under = Raycast(world,{15,.75f,8},{1,0,0});
+        const auto rain = TraceMotion(world,{},{15,2,8},{0,-2,0});
+        Check(above && above->block.x==17 && under && under->block.x==15 && rain &&
+              rain->type==Type::Water && rain->fraction==.5f,"Partial surface collision");
+        Check(stream.Edit(world,{16,0,8},Type::Air),"Cannot drain basin");
+        Check(stream.UpdateWater(world,dt) && world.WaterLevel({16,0,8})==full/2,
+              "Opening floor did not wake water");
+        for (int i=0;i<32;++i) stream.UpdateWater(world,dt);
+        int volume=0;
+        for (int x=0;x<32;++x) for (int y=0;y<5;++y) for (int z=0;z<16;++z)
+            volume += world.WaterLevel({x,y,z});
+        Check(volume==full && !world.WaterLevel(left) && !world.WaterLevel(right),"Drain lost water");
+
+        // A merged top, side faces and the neighboring chunk must share vertices.
+        VoxelWorld slope{{-1,0,0},{0,0,0}};
+        slope.SetBlock({-2,2,3},Type::Water);
+        slope.SetBlock({-1,2,3},Type::Water,full/4);
+        slope.SetBlock({0,2,3},Type::Water,3*full/4);
+        for (int x : {-1,0}) {
+            const ChunkCoord c{x,0,0};
+            auto mesh = VoxelMesher::BuildBinaryGreedy(slope.Neighbors(c));
+            const auto faces = ShapeWater(slope,c,SurfaceRanges::Partition(mesh).water);
+            int tops=0;
+            for (auto face : faces) {
+                if (((face.word>>20)&7)!=3) continue;
+                ++tops;
+                Check(!(face.word&0xff000) && face.drops!=0,"Merged top not split by changing level");
+                if ((face.word&15)==(x ? 15 : 0)) {
+                    const unsigned edge = x ? face.drops>>16 : face.drops&65535;
+                    Check(edge==0x4040,"Different heights on a shared water edge");
+                }
+            }
+            Check(tops==(x ? 2 : 1),"Missing water top");
+        }
+        const auto hit = TraceMotion(slope,{},{0,3,3},{0,-2,0});
+        Check(hit && std::abs(hit->fraction-.4375f)<.0001f,"Sloped surface height ignored");
+
+        // A closed window edge is not a drain. Continue after a cold load.
+        const auto empty = [](ChunkCoord,const WorldSettings&,auto&) { return VoxelChunk::Cells{}; };
+        TerrainStream edge({},empty,1);
+        VoxelWorld tray{{0,0,0},{0,0,0}};
+        for (auto p : {Cell{14,0,8},Cell{15,0,7},Cell{15,0,9}}) edge.Edit(tray,p,Type::Stone);
+        edge.Edit(tray,{15,0,8},Type::Water);
+        Check(!edge.UpdateWater(tray,dt) && tray.WaterLevel({15,0,8})==full,"Water escaped unloaded edge");
+        edge.Move(tray,{0,0,0},{1,0,0});
+        Check(!edge.UpdateWater(tray,dt),"Flow entered pending chunk");
+        FinishGeneration(edge,tray);
+        Check(edge.UpdateWater(tray,dt) && tray.WaterLevel({16,0,8})>0,"Flow did not resume");
+        const auto saved = tray.WaterLevel({15,0,8});
+        edge.Move(tray,{4,0,0},{4,0,0});
+        Check(tray.PartialWater().empty(),"Evicted levels retained");
+        edge.Move(tray,{0,0,0},{1,0,0});
+        FinishGeneration(edge,tray);
+        Check(saved>0 && saved<full && tray.WaterLevel({15,0,8})==saved,"Eviction changed water volume");
+
+        // A submerged passage between two shafts should transmit head even
+        // when there is no direct downhill route from the left surface.
+        TerrainStream pipe;
+        VoxelWorld tube{{0,0,0},{1,0,0}};
+        for (int x=13;x<=19;++x) for (int y=0;y<=3;++y) for (int z=7;z<=9;++z) {
+            const bool inside=z==8 && (x==14 || x==18 || (!y && x>14 && x<18));
+            if (!inside) tube.SetBlock({x,y,z},Type::Stone);
+            else if (!y) tube.SetBlock({x,y,z},Type::Water);
+        }
+        pipe.Edit(tube,{14,1,8},Type::Water);
+        Drain(tube);
+        for (int i=0;i<32;++i) pipe.UpdateWater(tube,dt);
+        Check(tube.WaterLevel({14,1,8})==full/2 && tube.WaterLevel({18,1,8})==full/2 &&
+              tube.DirtyCount()==0,"Pressure failed or flow invalidated solid geometry");
+        Check(!pipe.UpdateWater(tube,dt),"Equalized pipe did not sleep");
+        Check(!tube.SetFlow({13,1,8},full),"Flow replaced a wall");
+
+        // Opening a floor under a two-block column must not leave a gap.
+        TerrainStream falling;
+        VoxelWorld shaft{{0,0,0},{0,0,0}};
+        falling.Edit(shaft,{8,3,8},Type::Water);
+        falling.Edit(shaft,{8,4,8},Type::Water);
+        falling.UpdateWater(shaft,dt);
+        Check(shaft.WaterLevel({8,2,8})==full && shaft.WaterLevel({8,3,8})==full &&
+              !shaft.WaterLevel({8,4,8}),"Falling column split apart");
+
+        // Movement at the far edge must not suspend an unrelated local drop.
+        TerrainStream moving({},empty,1);
+        VoxelWorld local{{0,0,0},{0,0,0}};
+        moving.Edit(local,{8,2,8},Type::Water);
+        moving.Move(local,{0,0,0},{1,0,0});
+        Check(moving.ActivePending() && moving.UpdateWater(local,dt) &&
+              local.WaterLevel({8,1,8})==full,"Unrelated generation froze water");
+
+        TerrainStream flat;
+        VoxelWorld pool{{0,0,0},{1,0,0}};
+        for (int x=9;x<=21;++x) for (int z=2;z<=14;++z)
+            if (x==9 || x==21 || z==2 || z==14) pool.SetBlock({x,0,z},Type::Stone);
+            else if (x<15) flat.Edit(pool,{x,0,z},Type::Water);
+        for (int i=0;i<300;++i) {
+            flat.UpdateWater(pool,dt);
+            int total=0;
+            for (int x=10;x<21;++x) for (int z=3;z<14;++z)
+                total+=pool.WaterLevel({x,0,z});
+            Check(total==55*full,"Finite reservoir lost volume");
+        }
+        Check(!flat.UpdateWater(pool,dt),"Flat basin kept oscillating");
     }
 
     void TestWeather() {
@@ -1264,9 +1427,31 @@ namespace {
               fall.Falls()[0].impact.x==16 && count(fall,Kind::Stream)>16 &&
               count(fall,Kind::Foam)==1 && count(fall,Kind::Ring)==1, "Missing waterfall or foam");
         const auto tall = count(fall,Kind::Spray);
+        const Cell spring{15,23,8}, landing{16,8,8};
+        world.SetBlock(landing,Type::Water,VoxelWorld::FullWater/2);
+        fall.Publish(world,stream,{landing});
+        Check(fall.Falls().size()==1 && fall.Falls().front().impact.y==8,
+              "Changing water did not update a neighboring waterfall");
+        world.SetBlock(spring,Type::Air);
+        fall.Publish(world,stream,{spring});
+        // A neighboring stone ledge may become the natural spring for this chunk.
+        Weather rebuilt;
+        rebuilt.Configure(springs);
+        rebuilt.Publish(world,stream);
+        Check(fall.Falls().size()==rebuilt.Falls().size(),"Waterfall count differs from full rebuild");
+        for (size_t i=0;i<fall.Falls().size();++i) {
+            const auto& a=fall.Falls()[i].source;
+            const auto& b=rebuilt.Falls()[i].source;
+            Check((a.x!=spring.x || a.y!=spring.y || a.z!=spring.z) &&
+                  a.x==b.x && a.y==b.y && a.z==b.z,"Drained source still emits a waterfall");
+        }
+        world.SetBlock(spring,Type::Water);
+        world.SetBlock(landing,Type::Air);
+        fall.Publish(world,stream,{spring,landing});
+        Check(fall.Falls().size()==1 && fall.Falls().front().impact.y==7,"Stale falling water column");
         // A log interrupts the fall without adding a second rocky ledge.
         world.SetBlock({16,19,8},Type::Wood);
-        fall.Publish(world,stream);
+        fall.Publish(world,stream,{{16,19,8}});
         run(fall,60,eye);
         Check(fall.Falls().size()==1 && fall.Falls()[0].Drop()==4 &&
               !count(fall,Kind::Foam) && count(fall,Kind::Spray)>0, "Stale splash after edit");
@@ -1539,7 +1724,13 @@ namespace {
             for (const auto& pair : world.Chunks()) {
                 const auto neighbors = world.Neighbors(pair.first);
                 const auto simple = VoxelMesher::BuildCulling(neighbors);
-                const auto greedy = VoxelMesher::BuildGreedyMeshing(neighbors);
+                auto solid = VoxelMesher::BuildBinaryGreedy(neighbors);
+            auto water = SurfaceRanges::Partition(solid).water;
+            auto dynamic = VoxelMesher::BuildWater(neighbors);
+            std::sort(water.begin(),water.end());
+            std::sort(dynamic.begin(),dynamic.end());
+            Check(water==dynamic,"Dynamic and static water surfaces differ");
+            const auto greedy = VoxelMesher::BuildGreedyMeshing(neighbors);
                 culled += simple.Indices32.size() / 6;
                 merged += greedy.Indices32.size() / 6;
                 Check(Faces(simple, neighbors.center) == Faces(greedy, neighbors.center), "Mismatch at seam");
@@ -1576,6 +1767,7 @@ int main(int argc, char** argv) {
         else if (suite == "Caves") TestCaves();
         else if (suite == "Features") TestFeatures();
         else if (suite == "Water") TestWater();
+        else if (suite == "WaterFlow") TestWaterFlow();
         else if (suite == "Weather") TestWeather();
         else if (suite == "Saves") TestSaves();
         else if (suite == "MeshBenchmark") { MeshBenchmark(); return 0; }
