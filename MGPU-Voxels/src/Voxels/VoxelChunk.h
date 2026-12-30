@@ -20,6 +20,7 @@ namespace Voxels {
             void Set(unsigned cell, unsigned value);
             void Reset(unsigned states, unsigned volume);
             bool Uniform() const { return bits_ == 0; }
+            bool SameWidth(const ChunkIndices& other) const { return bits_==other.bits_; }
             std::size_t Bytes() const { return bytes_.capacity(); }
             bool operator==(const ChunkIndices& other) const { return bytes_ == other.bytes_; }
 
@@ -80,7 +81,14 @@ namespace Voxels {
                 ++next.counts_[id];
                 --next.counts_[old];
                 const auto slots = next.BuildPalette();
-                if (!next.Uniform()) {
+                if (Uniform() && slots[old]==0) {
+                    // A first drop in air already has zeroes in every other slot.
+                    next.indices_.Set(cell,slots[id]);
+                } else if (id==TypeCount-1 && counts_[old]>1 && indices_.SameWidth(next.indices_)) {
+                    // Appending the last material (water) preserves all live indices.
+                    next.indices_=std::move(indices_);
+                    next.indices_.Set(cell,slots[id]);
+                } else if (!next.Uniform()) {
                     for (int i = 0; i < Volume; ++i) {
                         const auto source = static_cast<unsigned>(palette_[indices_.Get(i)]);
                         next.indices_.Set(i, slots[i == cell ? id : source]);

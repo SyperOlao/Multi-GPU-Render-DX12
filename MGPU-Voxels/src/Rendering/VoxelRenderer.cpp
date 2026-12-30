@@ -169,7 +169,18 @@ void VoxelRenderer::PrepareObjects(FrameResource& frame, const RenderScene& scen
     if (frame.waterCount && (!frame.water || frame.water->GetElementCount() < frame.waterCount))
         frame.water = std::make_shared<StructuredUploadBuffer<Voxels::WaterQuad>>(
             device_,(frame.waterCount+255u)&~255u,L"Sorted transparent instances");
-    for (UINT i=0; i<frame.waterCount; ++i) frame.water->CopyData(i,water[i].quad);
+    if (frame.waterCount) {
+        // Strip the CPU sort key in batches, then write contiguous ranges to
+        // upload memory. The depth order still includes spray and precipitation.
+        constexpr UINT batch=256;
+        Voxels::WaterQuad quads[batch];
+        for (UINT i=0;i<frame.waterCount;i+=batch) {
+            const UINT size=std::min(batch,frame.waterCount-i);
+            const auto* src=water.data()+i;
+            for (UINT j=0;j<size;++j) quads[j]=src[j].quad;
+            frame.water->UploadBuffer::CopyData(i,quads,size*sizeof(*quads));
+        }
+    }
     frame.EnsureObjectCapacity(device_, static_cast<UINT>(constants.size()));
     for (UINT i = 0; i < constants.size(); ++i) {
         frame.objectBuffer->CopyData(i, constants[i]);

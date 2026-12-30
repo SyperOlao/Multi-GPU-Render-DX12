@@ -3,6 +3,7 @@
 //
 #include <algorithm>
 #include "VoxelMesher.h"
+#include "VoxelWorld.h"
 #include <cassert>
 #include <cstdlib>
 #include <intrin.h>
@@ -149,11 +150,12 @@ namespace Voxels {
 
     // A flow tick updates the transparent instance stream only. Generate the
     // same packed rectangles without expanding or uploading any solid geometry.
-    std::vector<unsigned> VoxelMesher::BuildWater(const ChunkNeighbors& chunk) {
+    static std::vector<unsigned> WaterRectangles(const ChunkNeighbors& chunk,
+                                                 const VoxelWorld::WaterLevels::mapped_type* sparse) {
         if (!chunk.center.HasWater()) return {};
         Row faces[6][N][N]{};
-        for (int x=0;x<N;++x) for (int y=0;y<N;++y) for (int z=0;z<N;++z) {
-            if (chunk.center.GetBlock(x,y,z)!=BlockType::Water) continue;
+        const auto visit=[&](int x,int y,int z) {
+            if (chunk.center.GetBlock(x,y,z)!=BlockType::Water) return;
             const auto open = [&](int a,int b,int c) { return chunk.GetBlock(a,b,c)==BlockType::Air; };
             if (open(x-1,y,z)) faces[0][x][y] |= Row(1u<<z);
             if (open(x+1,y,z)) faces[1][x][y] |= Row(1u<<z);
@@ -161,6 +163,14 @@ namespace Voxels {
             if (open(x,y+1,z)) faces[3][y][z] |= Row(1u<<x);
             if (open(x,y,z-1)) faces[4][z][y] |= Row(1u<<x);
             if (open(x,y,z+1)) faces[5][z][y] |= Row(1u<<x);
+        };
+        if (sparse) {
+            for (const auto& [index,level] : *sparse) {
+                const auto p=GlobalCell({},index);
+                visit(p.x,p.y,p.z);
+            }
+        } else {
+            for (int x=0;x<N;++x) for (int y=0;y<N;++y) for (int z=0;z<N;++z) visit(x,y,z);
         }
         std::vector<QuadRegion> rectangles;
         for (int face=0;face<6;++face)
@@ -172,6 +182,19 @@ namespace Voxels {
             result.push_back(r.u | (r.v<<4) | (r.slice<<8) | ((r.width-1)<<12) |
                              ((r.height-1)<<16) | (r.key<<20) | (unsigned(Tile::Water)<<23));
         return result;
+    }
+
+    std::vector<unsigned> VoxelMesher::BuildWater(const ChunkNeighbors& chunk) {
+        return WaterRectangles(chunk,nullptr);
+    }
+
+    std::vector<unsigned> VoxelMesher::BuildWater(const VoxelWorld& world,ChunkCoord c) {
+        // LOD preserves the full-resolution waterline and all six neighbors
+        // of a wet cell. A spring in dry terrain already lists every wet cell.
+        const bool baseWater=world.Chunks().at(c).blocks.HasWater();
+        const auto it=world.Waterfalls().find(c);
+        if (!baseWater && it==world.Waterfalls().end()) return {};
+        return WaterRectangles(world.Neighbors(c,true),baseWater ? nullptr : &it->second);
     }
 
     SurfaceRanges SurfaceRanges::Partition(GeometryGenerator::MeshData& mesh) {

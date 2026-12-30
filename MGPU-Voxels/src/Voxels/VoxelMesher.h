@@ -10,6 +10,8 @@
 #include "ChunkNeighbors.h"
 
 namespace Voxels {
+    class VoxelWorld;
+    struct ChunkCoord;
     // Same compact ranges as VoxelMeshing.hlsl. The water rectangles are
     // combined across all visible chunks and sorted again for each camera.
     struct SurfaceRanges {
@@ -22,6 +24,7 @@ namespace Voxels {
     class VoxelMesher {
     public:
         static std::vector<unsigned> BuildWater(const ChunkNeighbors& chunk);
+        static std::vector<unsigned> BuildWater(const VoxelWorld& world, ChunkCoord c);
         static GeometryGenerator::MeshData BuildCulling(const ChunkNeighbors& chunk);
         static GeometryGenerator::MeshData BuildGreedyMeshing(const ChunkNeighbors& chunk);
         static GeometryGenerator::MeshData BuildBinaryGreedy(const ChunkNeighbors& chunk,

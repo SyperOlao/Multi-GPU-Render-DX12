@@ -176,25 +176,35 @@ namespace Voxels {
         return type==BlockType::Air && FallLevel(global) ? BlockType::Water : type;
     }
 
-    void VoxelWorld::SetWaterfalls(WaterLevels next, std::vector<Cell>* changed) {
-        // Only republish chunks where occupancy or a shared corner actually changed.
-        if (falls_==next) return;
-        const auto diff=[&](const WaterLevels& a,const WaterLevels& b,bool checkLevel) {
-            for (const auto& [c,cells] : a) {
-                const auto other=b.find(c);
-                for (const auto& [index,level] : cells) {
-                    if (other!=b.end()) {
-                        const auto it=other->second.find(index);
-                        if (it!=other->second.end() && (!checkLevel || it->second==level)) continue;
-                    }
-                    wetBlocks_.erase(c);
-                    if (changed) changed->push_back(GlobalCell(c,index));
+    void VoxelWorld::UpdateWaterfalls(WaterLevels patches, std::vector<Cell>* changed) {
+        for (auto& [c,next] : patches) {
+            if (!Bounds().Contains(c)) continue;
+            auto& current=falls_[c];
+            // Both maps are ordered. Emit a changed height once and keep the
+            // combined palette when only the surface shape has changed.
+            auto a=current.begin(), b=next.begin();
+            bool occupancy=false;
+            while (a!=current.end() || b!=next.end()) {
+                int index;
+                if (b==next.end() || (a!=current.end() && a->first<b->first)) {
+                    index=(a++)->first;
+                    occupancy=true;
+                } else if (a==current.end() || b->first<a->first) {
+                    index=(b++)->first;
+                    occupancy=true;
+                } else {
+                    index=a->first;
+                    const bool same=a->second==b->second;
+                    ++a;
+                    ++b;
+                    if (same) continue;
                 }
+                if (changed) changed->push_back(GlobalCell(c,index));
             }
-        };
-        diff(falls_,next,false);
-        diff(next,falls_,true);
-        falls_=std::move(next);
+            if (occupancy) wetBlocks_.erase(c);
+            if (next.empty()) falls_.erase(c);
+            else current=std::move(next);
+        }
     }
 
     const VoxelChunk* VoxelWorld::WaterBlocks(ChunkCoord c) const {

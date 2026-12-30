@@ -96,7 +96,16 @@ namespace Voxels {
         float Surface(Vec p, Column& column) const;
         bool PublishTerrain(const VoxelWorld& world,const TerrainStream& terrain,
                             const std::vector<Cell>& changes,bool streaming);
-        VoxelWorld::WaterLevels BuildWaterfalls();
+        struct FallRoute {
+            Cell impact{};
+            // Includes blocked outlets and probes just outside the active window.
+            std::vector<ChunkCoord> sampled;
+            VoxelWorld::WaterLevels water;
+            std::vector<Waterfall> impacts;
+            bool dirty=true, active=false;
+        };
+        void TraceFall(const Waterfall& fall,FallRoute& route) const;
+        void UpdateWaterfalls(VoxelWorld& world,std::vector<Cell>* changed);
         bool PublishChanges(const VoxelWorld& world, const TerrainStream& terrain,
                             const std::vector<Cell>& changes);
         void FindFalls();
@@ -125,6 +134,8 @@ namespace Voxels {
         std::vector<SnowCap> cover_;
         SnowState pack_;
         std::vector<Waterfall> falls_, impacts_;
+        std::map<Cell,FallRoute> routes_;
+        std::size_t routeBytes_=0;
         std::mt19937 rng_;
         double elapsed_ = 0;
         unsigned ticks_ = 0, surfaceVersion_ = 0;

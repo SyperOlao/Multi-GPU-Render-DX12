@@ -52,7 +52,8 @@ namespace Voxels {
         using WaterLevels = std::map<ChunkCoord,std::map<int,std::uint8_t>>;
         const WaterLevels& PartialWater() const { return levels_; }
         const WaterLevels& Waterfalls() const { return falls_; }
-        void SetWaterfalls(WaterLevels next, std::vector<Cell>* changed);
+        // Each entry replaces one chunk. An empty entry drains that chunk.
+        void UpdateWaterfalls(WaterLevels patches, std::vector<Cell>* changed);
         const VoxelChunk* WaterBlocks(ChunkCoord c) const;
         int WaterLevel(Cell global) const;
         // Corner at (x-.5, z-.5). Drop uses 1/128 blocks, as in VoxelWater.hlsl.

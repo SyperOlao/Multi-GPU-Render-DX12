@@ -165,9 +165,15 @@ namespace Common {
         if (dynamicWater_.count(c)) {
             // Solid mesh tickets deliberately survive flow. The water prefix of
             // an older CPU or GPU mesh can therefore be empty or out of date.
-            Voxels::VoxelChunk scratch;
-            desc.shapedWater=std::make_shared<std::vector<Voxels::WaterFace>>(
-                Voxels::ShapeWater(world_,c,Voxels::VoxelMesher::BuildWater(world_.MeshNeighbors(c,scratch,true))));
+            // A solid mesh can arrive several frames after we published the
+            // water for the very same edit. Keep its immutable instances.
+            const auto revision=world_.Revision(c);
+            if (!item.water || item.waterRevision!=revision) {
+                item.water=std::make_shared<std::vector<Voxels::WaterFace>>(
+                    Voxels::ShapeWater(world_,c,Voxels::VoxelMesher::BuildWater(world_,c)));
+                item.waterRevision=revision;
+            }
+            desc.shapedWater=item.water;
         } else if (ranges && !ranges->water.empty() && !world_.PartialWater().empty()) {
             desc.shapedWater=std::make_shared<std::vector<Voxels::WaterFace>>(
                 Voxels::ShapeWater(world_,c,ranges->water));
@@ -205,22 +211,26 @@ namespace Common {
         // and the top of a column one layer below.
         // Many nearby cells can share a single chunk. Deduplicate before
         // consulting the render, visibility and mesh maps.
-        std::vector<Voxels::ChunkCoord> waterChunks;
-        waterChunks.reserve(changes_.size());
+        std::set<Voxels::ChunkCoord> waterChunks;
+        const auto bounds=world_.Bounds();
+        const auto touch=[&](Voxels::ChunkCoord c) {
+            if (bounds.Contains(c)) waterChunks.insert(c);
+        };
         for (const auto p : changes_) {
             const auto lo=Voxels::Locate({p.x-1,p.y-1,p.z-1}).chunk;
-            const auto hi=Voxels::Locate({p.x+1,p.y+1,p.z+1}).chunk;
-            for (int x=lo.x;x<=hi.x;++x) for (int z=lo.z;z<=hi.z;++z) for (int y=lo.y;y<=hi.y;++y) {
-                const Voxels::ChunkCoord c{x,y,z};
-                if (!world_.Bounds().Contains(c)) continue;
-                waterChunks.push_back(c);
-            }
+            const auto hi=Voxels::Locate({p.x+1,p.y,p.z+1}).chunk;
+            for (int x=lo.x;x<=hi.x;++x) for (int z=lo.z;z<=hi.z;++z)
+                for (int y=lo.y;y<=hi.y;++y) touch({x,y,z});
+            // Only the directly adjacent bottom face depends on a cell below.
+            if (Voxels::ChunkIndex(p.y+1)!=hi.y)
+                touch({Voxels::ChunkIndex(p.x),hi.y+1,Voxels::ChunkIndex(p.z)});
         }
-        std::sort(waterChunks.begin(),waterChunks.end());
-        const auto end=std::unique(waterChunks.begin(),waterChunks.end());
-        for (auto it=waterChunks.begin();it!=end;++it) {
-            dynamicWater_.insert(*it);
-            if (renderData_.count(*it)) refresh.insert(*it);
+        for (auto c : waterChunks) {
+            dynamicWater_.insert(c);
+            if (auto it=renderData_.find(c);it!=renderData_.end()) {
+                it->second.water.reset();
+                refresh.insert(c);
+            }
         }
         std::set<Voxels::ChunkCoord> ready;
         for (auto it=staged_.begin();it!=staged_.end();) {
@@ -418,11 +428,19 @@ namespace Common {
             const auto pos = camera->gameObject->GetTransform()->GetWorldPosition();
             const auto center = StreamingCenter(CameraChunk(pos, origin_),terrain_.Config());
             if (!syncNeeded_ && terrain_.Following(center)) return;
+            const auto previous=world_.Bounds();
+            const bool prefetch=terrain_.Plan().prefetch;
             assets.ReclaimMeshes();
             const auto frustum = CameraFrustum({camera->GetViewMatrix(), camera->GetProjectionMatrix()});
             terrain_.Follow(world_, center, [&](Voxels::ChunkCoord c) {
                 return ChunkVisible(frustum, Matrix::CreateTranslation(RelativePosition(Voxels::FirstCell(c), origin_)));
             }, assets.MeshUsage()+Voxels::StreamMemory{waterFaces_*224,0});
+            // Edits can cross a budget page boundary without moving the
+            // window. Keep the collision snapshot and publish only the edits.
+            if (!syncNeeded_ && previous==world_.Bounds() && prefetch==terrain_.Plan().prefetch) {
+                timings_.generationMs += Milliseconds(Clock::now()-start).count();
+                return;
+            }
         } else {
             const auto& w = terrain_.Config().world;
             const int y = Voxels::ChunkIndex(w.seaLevel);

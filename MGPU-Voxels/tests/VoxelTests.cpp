@@ -51,6 +51,13 @@ namespace {
         };
 
         // Force insertion and removal of slots before other live slots.
+        write(0,Type::Water);
+        verify(512);
+        write(0,Type::Air);
+        write(1,Type::Stone);
+        write(2,Type::Grass);
+        write(3,Type::Water);
+        Check(chunk==VoxelChunk::Pack(dense),"Appending water remapped the solid palette");
         for (int i = 0; i < VoxelChunk::Volume; ++i) write(i, Type::Stone);
         verify(0);
         write(0, Type::Grass);
@@ -1657,8 +1664,20 @@ namespace {
         Check(picked && picked->block==Cell{16,15,8},"Waterfall missing from voxel picking");
         VoxelChunk scratch;
         const auto wet=world.MeshNeighbors({1,1,0},scratch,true);
+        const auto sparse=VoxelMesher::BuildWater(world,{1,1,0});
+        Check(sparse==VoxelMesher::BuildWater(wet),"Sparse waterfall faces differ at a chunk seam");
+        const auto sheet=ShapeWater(world,{1,1,0},sparse);
+        int sides=0;
+        for (auto face : sheet) {
+            if (((face.word>>20)&7)!=4) continue;
+            const int y=(face.word>>4)&15, h=1+((face.word>>16)&15);
+            Check((y==0 && h==7 && !face.drops) || (y==7 && h==1 && face.drops),
+                  "A sloped lip split the flat side or lost its corner heights");
+            ++sides;
+        }
+        Check(sides==2,"Expected a merged vertical side and one shaped lip");
         Check(wet.GetBlock(0,-1,8)==Type::Water && wet.GetBlock(-1,7,8)==Type::Water &&
-              !ShapeWater(world,{1,1,0},VoxelMesher::BuildWater(wet)).empty(),
+              !sheet.empty(),
               "Waterfall missing at chunk seam");
         const auto beforeHitch=fall.Ticks();
         fall.Update(.402,eye,{});
@@ -1766,6 +1785,55 @@ namespace {
                   "Cascade did not refill after removing the dam");
         }
 
+        // Two independent springs feed the same column. Removing one must
+        // restore the other's fractional lip without draining the shared run.
+        {
+            VoxelWorld joined{{0,0,0},{1,1,0}};
+            Weather flow;
+            flow.Configure(springs);
+            const Cell right{17,21,8};
+            for (Cell s : {spring,right}) {
+                joined.SetBlock(s,Type::Water);
+                for (int dz : {-1,1}) joined.SetBlock({s.x,s.y,s.z+dz},Type::Wood);
+                joined.SetBlock({s.x+(s.x<16 ? -1 : 1),s.y,s.z},Type::Wood);
+            }
+            joined.SetBlock({16,7,8},Type::Water);
+            flow.Publish(joined,stream);
+            Check(flow.Falls().size()==2 && joined.WaterLevel({16,21,8})==32,"Unmerged springs");
+            joined.SetBlock(spring,Type::Air);
+            std::vector<Cell> dirty;
+            flow.Publish(joined,stream,{spring},false,&dirty);
+            Check(dirty.size()==3 && joined.WaterLevel({16,21,8})==28 &&
+                  joined.WaterLevel({16,20,8})==32 && !joined.WaterLevel({16,22,8}),
+                  "Removing one spring damaged a shared cascade or republished unchanged cells");
+            const auto c=ChunkCoord{1,1,0};
+            Check(VoxelMesher::BuildWater(joined,c)==VoxelMesher::BuildWater(joined.Neighbors(c,true)),
+                  "Sparse path omitted water in a mixed chunk");
+            joined.SetBlock(right,Type::Air);
+            flow.Publish(joined,stream,{right});
+            Check(joined.Waterfalls().empty(),"Last spring left cached water");
+        }
+        // A probe beyond the window is a dependency even while the exit is closed.
+        {
+            VoxelWorld edge{{0,0,0},{0,1,0}};
+            Weather flow;
+            flow.Configure(springs);
+            edge.SetBlock({14,23,8},Type::Water);
+            for (Cell p : {Cell{13,23,8},Cell{14,23,7},Cell{14,23,9},Cell{15,14,8},
+                           Cell{14,15,8},Cell{15,15,7},Cell{15,15,9}})
+                edge.SetBlock(p,Type::Wood);
+            flow.Publish(edge,stream);
+            const auto closed=edge.Waterfalls();
+            edge.Resize({0,0,0},{1,1,0});
+            edge.SetBlock({16,7,8},Type::Water);
+            flow.Publish(edge,stream);
+            Check(edge.WaterLevel({16,15,8})==28 && edge.WaterLevel({16,8,8})==32,
+                  "Newly loaded exit did not invalidate a cached waterfall");
+            edge.Resize({0,0,0},{0,1,0});
+            flow.Publish(edge,stream);
+            Check(edge.Waterfalls()==closed,"Unloaded exit left a stale flow");
+        }
+
         stream.Reload(world);
         const auto visit = [&](ChunkCoord c) {
             stream.Follow(world,c);
@@ -1785,11 +1853,25 @@ namespace {
         fall.Configure(springs);
         visit({0,1,1});
         checkSource(7);
+        const auto checkRoutes=[&] {
+            VoxelWorld copy(world,world.Bounds());
+            Weather fresh;
+            fresh.Configure(springs);
+            fresh.Publish(copy,stream);
+            Check(world.Waterfalls()==copy.Waterfalls(),"Cached cascades differ from a fresh snapshot");
+        };
         const Cell obstruction{21,16,29};
         Check(stream.Edit(world,obstruction,Type::Stone),"Cannot obstruct natural spring");
-        fall.Publish(world,stream);
+        fall.Publish(world,stream,{obstruction});
+        checkRoutes();
         checkSource(16);
+        visit({1,1,1});
+        checkRoutes();
         Check(stream.Edit(world,obstruction,Type::Air),"Cannot restore natural spring");
+        fall.Publish(world,stream,{obstruction});
+        checkRoutes();
+        visit({0,1,1});
+        checkRoutes();
         visit({40,1,-20});
         visit({0,1,1});
         checkSource(7);

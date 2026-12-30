@@ -34,6 +34,8 @@ namespace Common {
         float visibility = 1.f;
         int lod = 0;
         std::size_t waterFaces = 0;
+        std::shared_ptr<const std::vector<Voxels::WaterFace>> water;
+        std::uint64_t waterRevision = 0;
     };
 
     class VoxelModule final : public ISceneModule {

@@ -38,6 +38,8 @@ namespace Voxels {
         births_.clear();
         falls_.clear();
         impacts_.clear();
+        routes_.clear();
+        routeBytes_=0;
         elapsed_ = emission_ = density_ = snow_ = 0;
         ticks_ = 0;
         climateReady_ = false;
@@ -98,7 +100,7 @@ namespace Voxels {
         // The procedural climate and obstacles above the window have not
         // changed. Refresh edited columns for solid blocks and fluid alike.
         std::set<std::pair<int,int>> owners;
-        bool reroute=false;
+        std::set<ChunkCoord> modified;
         for (Cell p : changes) {
             auto* column=At(p.x,p.z);
             if (!column) continue;
@@ -112,7 +114,7 @@ namespace Voxels {
             if (!snapshot_->SetBlock(p,type,level)) continue;
             // A ledge under a roof can divert a lower cascade even when
             // neither the highest obstacle nor the source has moved.
-            reroute |= materialChanged;
+            if (materialChanged && !routes_.empty()) modified.insert(Locate(p).chunk);
             // A fractional change inside a pool can move the landing height,
             // but only a full raised cell can start or stop a spring.
             if (samePool && (p.y<=world_.seaLevel || wasSpring==(level==VoxelWorld::FullWater))) continue;
@@ -131,6 +133,13 @@ namespace Voxels {
                 owners.emplace(ChunkIndex(p.x),ChunkIndex(p.z+d));
             }
         }
+        bool reroute=false;
+        if (!modified.empty()) for (auto& [source,route] : routes_) {
+            for (const auto c : route.sampled) if (modified.count(c)) {
+                route.dirty=reroute=true;
+                break;
+            }
+        }
         if (owners.empty()) return reroute;
         falls_.erase(std::remove_if(falls_.begin(),falls_.end(),[&](const Waterfall& f) {
             return owners.count({ChunkIndex(f.source.x),ChunkIndex(f.source.z)})!=0;
@@ -142,8 +151,9 @@ namespace Voxels {
 
     void Weather::Publish(VoxelWorld& world,const TerrainStream& terrain,
                           const std::vector<Cell>& changes,bool streaming,std::vector<Cell>* changedWater) {
-        if (PublishTerrain(world,terrain,changes,streaming))
-            world.SetWaterfalls(BuildWaterfalls(),changedWater);
+        if (PublishTerrain(world,terrain,changes,streaming) ||
+            (routes_.empty() && (!world.Waterfalls().empty() || !falls_.empty())))
+            UpdateWaterfalls(world,changedWater);
     }
 
     bool Weather::PublishTerrain(const VoxelWorld& world,const TerrainStream& terrain,
@@ -264,6 +274,15 @@ namespace Voxels {
             FindFalls();
             return true;
         }
+        // A previously blocked exit may now be loaded, or an entire
+        // downstream shelf may have left the window while its source stayed.
+        for (auto& [source,route] : routes_) {
+            for (auto c : route.sampled)
+                if (oldBounds.Contains(c)!=bounds.Contains(c) || changed.count({c.x,c.z})) {
+                    route.dirty=true;
+                    break;
+                }
+        }
         // Springs can cross a single horizontal cell. Refresh both sides of
         // new strips as well as former owners whose landing just unloaded.
         const auto refresh = [&](int x,int z) {
@@ -286,6 +305,8 @@ namespace Voxels {
     void Weather::FindFalls() {
         falls_.clear();
         impacts_.clear();
+        routes_.clear();
+        routeBytes_=0;
         if (!options_.waterfalls) return;
         const auto bounds = snapshot_->Bounds();
         for (int cx=bounds.first.x;cx<=bounds.last.x;++cx)
@@ -328,77 +349,135 @@ namespace Voxels {
         if (best && best->Drop()>0) falls_.push_back(*best);
     }
 
-    VoxelWorld::WaterLevels Weather::BuildWaterfalls() {
+    void Weather::UpdateWaterfalls(VoxelWorld& world,std::vector<Cell>* changed) {
+        VoxelWorld::WaterLevels patches;
+        const auto invalidate=[&](const VoxelWorld::WaterLevels& layers) {
+            for (const auto& [c,cells] : layers) patches.try_emplace(c);
+        };
+        // A reset or a new snapshot can inherit water from the previous window.
+        if (routes_.empty()) invalidate(world.Waterfalls());
+        for (const auto& f : falls_) {
+            auto& route=routes_[f.source];
+            if (route.dirty || !(route.impact==f.impact)) {
+                invalidate(route.water);
+                route.water.clear();
+                route.impacts.clear();
+                route.sampled.clear();
+                route.impact=f.impact;
+                TraceFall(f,route);
+                route.dirty=false;
+                invalidate(route.water);
+            }
+            route.active=true;
+        }
+        for (auto it=routes_.begin();it!=routes_.end();) {
+            if (!it->second.active) {
+                invalidate(it->second.water);
+                it=routes_.erase(it);
+            } else {
+                it->second.active=false;
+                ++it;
+            }
+        }
+        if (patches.empty()) return;
+        routeBytes_=routes_.size()*sizeof(decltype(routes_)::value_type);
+        // Compose only affected chunks. A shared stream survives removal of
+        // either source and produces one splash at each landing.
         impacts_.clear();
-        VoxelWorld::WaterLevels water;
-        if (!snapshot_ || !options_.waterfalls) return water;
+        std::set<Cell> landed;
+        for (const auto& f : falls_) {
+            const auto& route=routes_.at(f.source);
+            routeBytes_+=route.sampled.capacity()*sizeof(ChunkCoord)+route.impacts.capacity()*sizeof(Waterfall);
+            for (const auto& hit : route.impacts)
+                if (landed.insert(hit.impact).second) impacts_.push_back(hit);
+            for (const auto& [c,cells] : route.water) {
+                routeBytes_+=sizeof(VoxelWorld::WaterLevels::value_type)
+                           + cells.size()*sizeof(VoxelWorld::WaterLevels::mapped_type::value_type);
+                const auto it=patches.find(c);
+                if (it==patches.end()) continue;
+                auto& out=it->second;
+                if (out.empty()) out=cells;
+                else for (const auto& [index,level] : cells) {
+                    auto& value=out[index];
+                    value=std::max(value,level);
+                }
+            }
+        }
+        world.UpdateWaterfalls(std::move(patches),changed);
+    }
+
+    void Weather::TraceFall(const Waterfall& f,FallRoute& route) const {
         constexpr int full=VoxelWorld::FullWater, step=full/8;
         constexpr int directions[][2]={{1,0},{-1,0},{0,1},{0,-1}};
         // Missing chunks are neither open drains nor shelves to spread over.
+        const VoxelChunk* blocks=nullptr;
+        ChunkCoord last{};
         const auto block=[&](Cell p) -> std::optional<BlockType> {
             if (p.y<floor_ || p.y>ceiling_) return {};
             const auto [c,q]=Locate(p);
-            const auto it=snapshot_->Chunks().find(c);
-            if (it==snapshot_->Chunks().end() || it->second.loading) return {};
-            return it->second.blocks.GetBlock(q.x,q.y,q.z);
+            if (route.sampled.empty() || !(last==c)) {
+                last=c;
+                if (std::find(route.sampled.begin(),route.sampled.end(),c)==route.sampled.end())
+                    route.sampled.push_back(c);
+                const auto it=snapshot_->Chunks().find(c);
+                blocks=it==snapshot_->Chunks().end() || it->second.loading ? nullptr : &it->second.blocks;
+            }
+            if (!blocks) return {};
+            return blocks->GetBlock(q.x,q.y,q.z);
         };
         struct Flow { Cell p; int level; };
         std::vector<Flow> pending;
         const auto fill=[&](Cell p,int level) {
             const auto [c,local]=Locate(p);
-            auto& current=water[c][CellIndex(local)];
+            auto& current=route.water[c][CellIndex(local)];
             if (current>=level) return false;
             current=static_cast<std::uint8_t>(level);
             return true;
         };
-        for (const auto& f : falls_) {
-            // A rocky spring starts on top of its ledge. A raised pool
-            // already owns that cell, and spills at its own surface level.
-            Cell lip=f.source;
-            if (block(lip)!=BlockType::Water && lip.y<ceiling_) {
-                ++lip.y;
-                if (block(lip)!=BlockType::Air) continue;
-                fill(lip,full);
-            }
-            const Cell first{f.impact.x,lip.y,f.impact.z};
-            if (block(first)!=BlockType::Air) continue;
-            pending.clear();
-            pending.push_back({first,full-step});
-            for (std::size_t i=0;i<pending.size();++i) {
-                auto [p,level]=pending[i];
-                if (!fill(p,level)) continue;
-                const Cell start=p;
-                // Fill the entire vertical run before turning. Falling water
-                // regains its full head and never fans out in mid-air.
-                auto target=block({p.x,p.y-1,p.z});
-                while (target==BlockType::Air) {
-                    if (!fill({p.x,p.y-1,p.z},full)) break;
-                    --p.y;
-                    level=full;
-                    target=block({p.x,p.y-1,p.z});
-                }
-                if (!target || target==BlockType::Air) continue;
-                const Cell below{p.x,p.y-1,p.z};
-                if (start.y>p.y) impacts_.push_back({start,below,*target});
-                if (target==BlockType::Water || level<=step) continue;
-                // Prefer an open drop. On a shelf spread across face neighbors,
-                // losing one eighth per step, until an edge or a wall is met.
-                Cell outlets[4];
-                int count=0;
-                bool spilling=false;
-                for (const auto& d : directions) {
-                    const Cell q{p.x+d[0],p.y,p.z+d[1]};
-                    if (block(q)!=BlockType::Air) continue;
-                    const auto under=block({q.x,q.y-1,q.z});
-                    if (!under) continue;
-                    const bool drop=under==BlockType::Air || under==BlockType::Water;
-                    if (drop && !spilling) { count=0; spilling=true; }
-                    if (drop==spilling) outlets[count++]=q;
-                }
-                for (int j=0;j<count;++j) pending.push_back({outlets[j],level-step});
-            }
+        // A rocky spring starts on top of its ledge. A raised pool
+        // already owns that cell, and spills at its own surface level.
+        Cell lip=f.source;
+        if (block(lip)!=BlockType::Water && lip.y<ceiling_) {
+            ++lip.y;
+            if (block(lip)!=BlockType::Air) return;
+            fill(lip,full);
         }
-        return water;
+        const Cell first{f.impact.x,lip.y,f.impact.z};
+        if (block(first)!=BlockType::Air) return;
+        pending.push_back({first,full-step});
+        for (std::size_t i=0;i<pending.size();++i) {
+            auto [p,level]=pending[i];
+            if (!fill(p,level)) continue;
+            const Cell start=p;
+            // Fill the entire vertical run before turning. Falling water
+            // regains its full head and never fans out in mid-air.
+            auto target=block({p.x,p.y-1,p.z});
+            while (target==BlockType::Air) {
+                if (!fill({p.x,p.y-1,p.z},full)) break;
+                --p.y;
+                level=full;
+                target=block({p.x,p.y-1,p.z});
+            }
+            if (!target || target==BlockType::Air) continue;
+            const Cell below{p.x,p.y-1,p.z};
+            if (start.y>p.y) route.impacts.push_back({start,below,*target});
+            if (target==BlockType::Water || level<=step) continue;
+            // Prefer an open drop. On a shelf spread across face neighbors,
+            // losing one eighth per step, until an edge or a wall is met.
+            Cell outlets[4];
+            int count=0;
+            bool spilling=false;
+            for (const auto& d : directions) {
+                const Cell q{p.x+d[0],p.y,p.z+d[1]};
+                if (block(q)!=BlockType::Air) continue;
+                const auto under=block({q.x,q.y-1,q.z});
+                if (!under) continue;
+                const bool drop=under==BlockType::Air || under==BlockType::Water;
+                if (drop && !spilling) { count=0; spilling=true; }
+                if (drop==spilling) outlets[count++]=q;
+            }
+            for (int j=0;j<count;++j) pending.push_back({outlets[j],level-step});
+        }
     }
 
     void Weather::Emit(Particle p) {
@@ -708,6 +787,6 @@ namespace Voxels {
         return (particles_.capacity()+births_.capacity())*sizeof(Particle)
              + sprites_.capacity()*sizeof(WeatherSprite) + (falls_.capacity()+impacts_.capacity())*sizeof(Waterfall)
              + columns_.capacity()*sizeof(Column) + cover_.capacity()*sizeof(SnowCap)
-             + pack_.local.size()*sizeof(decltype(pack_.local)::value_type);
+             + pack_.local.size()*sizeof(decltype(pack_.local)::value_type) + routeBytes_;
     }
 }
