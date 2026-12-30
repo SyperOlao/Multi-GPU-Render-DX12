@@ -87,13 +87,13 @@ namespace Voxels {
         auto& changes=edits_[config_.SaveKey()];
         std::optional<BlockType> original;
         if (pending == requests_.end()) {
-            original=world.GetBlock(p);
+            original=world.BaseBlock(p);
             if (!(manual ? world.SetBlock(p,type,level) : world.SetFlow(p,level))) return false;
         } else {
             // Air on an unfilled placeholder is a real deletion. Save it before the
             // worker sees the base terrain, even when the placeholder already reads air.
             if (pending->second.refreshing) {
-                original=world.GetBlock(p);
+                original=world.BaseBlock(p);
                 if (!world.SetBlock(p,type,level)) return false;
             }
             const auto& entries = changes[c];

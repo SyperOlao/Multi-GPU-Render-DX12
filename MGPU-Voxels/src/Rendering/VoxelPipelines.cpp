@@ -131,11 +131,9 @@ namespace Common {
         leafPS(ShaderId::LeafShadowPS,L"Shaders\\Shadows.hlsl");
         leafPS(ShaderId::LeafNormalsPS,L"Shaders\\DrawNormals.hlsl");
         const auto water = L"Shaders\\VoxelWater.hlsl";
-        const auto waterTile = tileId(Voxels::Tile::Water);
-        const D3D_SHADER_MACRO waterMacros[] = {{"WATER_TILE",waterTile.c_str()}, {nullptr,nullptr}};
-        shaders[ShaderId::WaterVS] = std::make_unique<GShader>(water,VertexShader,waterMacros,"VS","vs_5_1");
-        shaders[ShaderId::WaterPS] = std::make_unique<GShader>(water,PixelShader,waterMacros,"PS","ps_5_1");
-        shaders[ShaderId::WaterGridPS] = std::make_unique<GShader>(water,PixelShader,waterMacros,"GridPS","ps_5_1");
+        shaders[ShaderId::WaterVS] = std::make_unique<GShader>(water,VertexShader,nullptr,"VS","vs_5_1");
+        shaders[ShaderId::WaterPS] = std::make_unique<GShader>(water,PixelShader,nullptr,"PS","ps_5_1");
+        shaders[ShaderId::WaterGridPS] = std::make_unique<GShader>(water,PixelShader,nullptr,"GridPS","ps_5_1");
         const auto cover = L"Shaders\\SnowCover.hlsl";
         const auto snowTile = tileId(Voxels::Tile::Snow);
         const D3D_SHADER_MACRO snowMacros[] = {{"SNOW_TILE",snowTile.c_str()}, {nullptr,nullptr}};

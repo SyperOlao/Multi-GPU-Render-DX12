@@ -86,7 +86,8 @@ namespace Voxels {
             const double t = std::min({next[0], next[1], next[2]});
             if (*occupied) {
                 std::optional<double> contact = enter;
-                if (world && !world->PartialWater().empty() && world->GetBlock(current)==BlockType::Water &&
+                if (world && (!world->PartialWater().empty() || !world->Waterfalls().empty()) &&
+                    world->GetBlock(current)==BlockType::Water &&
                     world->Chunks().at(Locate(current).chunk).Readable())
                     contact = WaterContact(*world,current,o,d,enter,std::min(t,leave));
                 if (contact) {
@@ -126,7 +127,7 @@ namespace Voxels {
                 result.type = BlockType::Air; // Stop without spawning a splash.
                 return true;
             }
-            result.type = chunk.blocks.GetBlock(local.x,local.y,local.z);
+            result.type = world.Waterfalls().empty() ? chunk.blocks.GetBlock(local.x,local.y,local.z) : world.GetBlock(p);
             return result.type != BlockType::Air;
         },start,delta,renderOrigin,&result.fraction,&world);
         if (!hit) return {};
@@ -148,7 +149,7 @@ namespace Voxels {
             const auto [c, local] = Locate(p);
             const auto& state = world.Chunks().at(c);
             if (!state.Readable()) return {}; // Never pick through a layer of unknown blocks.
-            const auto type = state.blocks.GetBlock(local.x,local.y,local.z);
+            const auto type = world.Waterfalls().empty() ? state.blocks.GetBlock(local.x,local.y,local.z) : world.GetBlock(p);
             return Definition(type).pickable && !(water == WaterPick::Through && type == BlockType::Water);
         }, origin, direction, renderOrigin, nullptr, &world);
     }

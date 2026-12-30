@@ -41,6 +41,8 @@ namespace Voxels {
 
         [[nodiscard]] Cell EndCell() const;
 
+        // Springs occupy air without becoming saved edits or feeding the finite-volume solver.
+        [[nodiscard]] BlockType BaseBlock(Cell global) const;
         [[nodiscard]] BlockType GetBlock(Cell global) const;
 
         [[nodiscard]] bool IsSolid(Cell global) const { return GetBlock(global) != BlockType::Air; }
@@ -49,6 +51,9 @@ namespace Voxels {
         static constexpr int FullWater = 32;
         using WaterLevels = std::map<ChunkCoord,std::map<int,std::uint8_t>>;
         const WaterLevels& PartialWater() const { return levels_; }
+        const WaterLevels& Waterfalls() const { return falls_; }
+        void SetWaterfalls(WaterLevels next, std::vector<Cell>* changed);
+        const VoxelChunk* WaterBlocks(ChunkCoord c) const;
         int WaterLevel(Cell global) const;
         // Corner at (x-.5, z-.5). Drop uses 1/128 blocks, as in VoxelWater.hlsl.
         unsigned WaterDrop(Cell corner) const;
@@ -60,8 +65,8 @@ namespace Voxels {
             return SetBlock(global, solid ? BlockType::Grass : BlockType::Air);
         }
 
-        [[nodiscard]] ChunkNeighbors Neighbors(ChunkCoord c) const;
-        ChunkNeighbors MeshNeighbors(ChunkCoord c, VoxelChunk& scratch) const;
+        [[nodiscard]] ChunkNeighbors Neighbors(ChunkCoord c, bool includeFalls = false) const;
+        ChunkNeighbors MeshNeighbors(ChunkCoord c, VoxelChunk& scratch, bool includeFalls = false) const;
         void SetDetailMask(ChunkCoord c, std::uint64_t mask);
         const std::array<unsigned,3>& LodCounts() const { return lodCounts_; }
         void SelectLods(ChunkCoord camera, int maxLevel, int minY, int maxY);
@@ -105,6 +110,7 @@ namespace Voxels {
     private:
         [[nodiscard]] const VoxelChunk *Find(ChunkCoord c) const;
 
+        int FallLevel(Cell global) const;
         bool WriteBlock(Cell global, BlockType type, int level, bool flow);
         void MarkDirty(ChunkCoord c, bool lodOnly=false);
         void MarkNeighbors(ChunkCoord c);
@@ -114,7 +120,9 @@ namespace Voxels {
 
         ChunkCoord first_{}, last_{};
         std::map<ChunkCoord, ChunkState> chunks_;
-        WaterLevels levels_;
+        WaterLevels levels_, falls_;
+        // Combined palettes are only needed when rebuilding transparent faces.
+        mutable std::map<ChunkCoord,VoxelChunk> wetBlocks_;
         std::array<unsigned,3> lodCounts_{};
         bool keepSides_ = false;
         std::map<ChunkCoord,VoxelChunk> borders_;

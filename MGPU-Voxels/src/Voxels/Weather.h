@@ -5,18 +5,16 @@
 #include <random>
 
 namespace Voxels {
-    enum class EffectKind { Rain, Snow, Spray, Ring, Foam, Stream, Melt };
+    enum class EffectKind { Rain, Snow, Spray, Ring, Foam, Melt };
 
-    // Mirrors EffectData in VoxelWater.hlsl. Streams use half-width and
-    // half-length vectors. Droplets use velocity and camera-facing billboards.
+    // Mirrors EffectData in Weather.hlsli.
     struct EffectData {
-        DirectX::SimpleMath::Vector3 across;
         float width;
         DirectX::SimpleMath::Vector3 along;
         float height;
         float kind, alpha, phase, variation;
     };
-    static_assert(sizeof(EffectData) == 48);
+    static_assert(sizeof(EffectData) == 36);
 
     struct WeatherSprite {
         DirectX::SimpleMath::Vector3 center;
@@ -48,13 +46,14 @@ namespace Voxels {
     class Weather {
         using Vec = DirectX::SimpleMath::Vector3;
     public:
-        static constexpr unsigned MaxParticles = 6144, MaxFalls = 24, MaxSegments = 48;
+        static constexpr unsigned MaxParticles = 6144, MaxFalls = 24;
         static constexpr double Step = 1.0/60;
         static constexpr unsigned MaxStepsPerFrame = 2;
         static constexpr float MaxSnowDepth = .25f;
         // A window change rebuilds the collision snapshot. Edits update it in place.
-        void Publish(const VoxelWorld& world, const TerrainStream& terrain,
-                     const std::vector<Cell>& changes = {}, bool streaming = false);
+        void Publish(VoxelWorld& world, const TerrainStream& terrain,
+                     const std::vector<Cell>& changes = {}, bool streaming = false,
+                     std::vector<Cell>* changedWater = nullptr);
         void Configure(WeatherSettings options);
         void Update(double seconds, Vec eye, Cell renderOrigin);
         void Reset();
@@ -95,8 +94,11 @@ namespace Voxels {
         Column* At(int x,int z);
         Column* Below(Vec p);
         float Surface(Vec p, Column& column) const;
-        void PublishChanges(const VoxelWorld& world, const TerrainStream& terrain,
-                          const std::vector<Cell>& changes);
+        bool PublishTerrain(const VoxelWorld& world,const TerrainStream& terrain,
+                            const std::vector<Cell>& changes,bool streaming);
+        VoxelWorld::WaterLevels BuildWaterfalls();
+        bool PublishChanges(const VoxelWorld& world, const TerrainStream& terrain,
+                            const std::vector<Cell>& changes);
         void FindFalls();
         void FindFall(int cx, int cz);
         void Tick(Vec eye);
@@ -122,7 +124,7 @@ namespace Voxels {
         std::vector<WeatherSprite> sprites_;
         std::vector<SnowCap> cover_;
         SnowState pack_;
-        std::vector<Waterfall> falls_;
+        std::vector<Waterfall> falls_, impacts_;
         std::mt19937 rng_;
         double elapsed_ = 0;
         unsigned ticks_ = 0, surfaceVersion_ = 0;

@@ -37,6 +37,7 @@ namespace Voxels {
         cover_.clear();
         births_.clear();
         falls_.clear();
+        impacts_.clear();
         elapsed_ = emission_ = density_ = snow_ = 0;
         ticks_ = 0;
         climateReady_ = false;
@@ -92,21 +93,26 @@ namespace Voxels {
         return column.top+.5f-(d[0]*(1-hi)+d[u>v ? 1 : 2]*(hi-lo)+d[3]*lo)/128.f;
     }
 
-    void Weather::PublishChanges(const VoxelWorld& world,const TerrainStream& terrain,
+    bool Weather::PublishChanges(const VoxelWorld& world,const TerrainStream& terrain,
                                const std::vector<Cell>& changes) {
         // The procedural climate and obstacles above the window have not
         // changed. Refresh edited columns for solid blocks and fluid alike.
         std::set<std::pair<int,int>> owners;
+        bool reroute=false;
         for (Cell p : changes) {
             auto* column=At(p.x,p.z);
             if (!column) continue;
             auto& col=*column;
-            const auto type=world.GetBlock(p);
+            const auto type=world.BaseBlock(p);
+            const bool materialChanged=snapshot_->BaseBlock(p)!=type;
             const auto level=type==BlockType::Water ? world.WaterLevel(p) : 0;
             const bool samePool=p.y==col.top && type==BlockType::Water && col.material==type;
             const bool wasSpring=samePool && p.y>world_.seaLevel &&
                                  snapshot_->WaterLevel(p)==VoxelWorld::FullWater;
             if (!snapshot_->SetBlock(p,type,level)) continue;
+            // A ledge under a roof can divert a lower cascade even when
+            // neither the highest obstacle nor the source has moved.
+            reroute |= materialChanged;
             // A fractional change inside a pool can move the landing height,
             // but only a full raised cell can start or stop a spring.
             if (samePool && (p.y<=world_.seaLevel || wasSpring==(level==VoxelWorld::FullWater))) continue;
@@ -114,7 +120,7 @@ namespace Voxels {
             col.top = p.y;
             col.material = type;
             while (col.material==BlockType::Air && col.top>floor_)
-                col.material = world.GetBlock({p.x,--col.top,p.z});
+                col.material = world.BaseBlock({p.x,--col.top,p.z});
             if (col.material==BlockType::Air) col.top = floor_-1;
             ClearSurface(p.x,p.z,col);
             if (!terrain.Columns(Locate(p).chunk)) col.ground = col.top;
@@ -125,19 +131,26 @@ namespace Voxels {
                 owners.emplace(ChunkIndex(p.x),ChunkIndex(p.z+d));
             }
         }
-        if (owners.empty()) return;
+        if (owners.empty()) return reroute;
         falls_.erase(std::remove_if(falls_.begin(),falls_.end(),[&](const Waterfall& f) {
             return owners.count({ChunkIndex(f.source.x),ChunkIndex(f.source.z)})!=0;
         }),falls_.end());
         for (const auto& [cx,cz] : owners)
             if (At(cx*VoxelChunk::Size,cz*VoxelChunk::Size)) FindFall(cx,cz);
+        return true;
     }
 
-    void Weather::Publish(const VoxelWorld& world,const TerrainStream& terrain,
-                          const std::vector<Cell>& changes, bool streaming) {
+    void Weather::Publish(VoxelWorld& world,const TerrainStream& terrain,
+                          const std::vector<Cell>& changes,bool streaming,std::vector<Cell>* changedWater) {
+        if (PublishTerrain(world,terrain,changes,streaming))
+            world.SetWaterfalls(BuildWaterfalls(),changedWater);
+    }
+
+    bool Weather::PublishTerrain(const VoxelWorld& world,const TerrainStream& terrain,
+                                 const std::vector<Cell>& changes,bool streaming) {
         const auto& w = terrain.Config().world;
         if (snapshot_ && (!(world_ == w) || snapshot_->WorldId()!=world.WorldId())) Reset();
-        if ((!options_.Enabled() && pack_.depth==0) || terrain.Config().stage6) { Reset(); return; }
+        if ((!options_.Enabled() && pack_.depth==0) || terrain.Config().stage6) { Reset(); return true; }
         // Edits can affect the corner of a diagonally adjacent column.
         ++surfaceVersion_;
         constexpr int n = VoxelChunk::Size;
@@ -150,10 +163,8 @@ namespace Voxels {
             bounds.first.x+=trimX; bounds.last.x-=trimX;
             bounds.first.z+=trimZ; bounds.last.z-=trimZ;
         }
-        if (snapshot_ && !changes.empty() && snapshot_->Bounds()==bounds) {
-            PublishChanges(world,terrain,changes);
-            return;
-        }
+        if (snapshot_ && !changes.empty() && snapshot_->Bounds()==bounds)
+            return PublishChanges(world,terrain,changes);
         if (!snapshot_) rng_.seed(w.seed ^ 0xacf9476du);
         world_ = w;
         const auto low = FirstCell(bounds.first);
@@ -251,7 +262,7 @@ namespace Voxels {
         snapshot_.emplace(world,bounds);
         if (!overlap || !options_.waterfalls) {
             FindFalls();
-            return;
+            return true;
         }
         // Springs can cross a single horizontal cell. Refresh both sides of
         // new strips as well as former owners whose landing just unloaded.
@@ -269,10 +280,12 @@ namespace Voxels {
         for (int x=bounds.first.x;x<=bounds.last.x;++x)
             for (int z=bounds.first.z;z<=bounds.last.z;++z)
                 if (refresh(x,z)) FindFall(x,z);
+        return true;
     }
 
     void Weather::FindFalls() {
         falls_.clear();
+        impacts_.clear();
         if (!options_.waterfalls) return;
         const auto bounds = snapshot_->Bounds();
         for (int cx=bounds.first.x;cx<=bounds.last.x;++cx)
@@ -313,6 +326,79 @@ namespace Voxels {
             }
         }
         if (best && best->Drop()>0) falls_.push_back(*best);
+    }
+
+    VoxelWorld::WaterLevels Weather::BuildWaterfalls() {
+        impacts_.clear();
+        VoxelWorld::WaterLevels water;
+        if (!snapshot_ || !options_.waterfalls) return water;
+        constexpr int full=VoxelWorld::FullWater, step=full/8;
+        constexpr int directions[][2]={{1,0},{-1,0},{0,1},{0,-1}};
+        // Missing chunks are neither open drains nor shelves to spread over.
+        const auto block=[&](Cell p) -> std::optional<BlockType> {
+            if (p.y<floor_ || p.y>ceiling_) return {};
+            const auto [c,q]=Locate(p);
+            const auto it=snapshot_->Chunks().find(c);
+            if (it==snapshot_->Chunks().end() || it->second.loading) return {};
+            return it->second.blocks.GetBlock(q.x,q.y,q.z);
+        };
+        struct Flow { Cell p; int level; };
+        std::vector<Flow> pending;
+        const auto fill=[&](Cell p,int level) {
+            const auto [c,local]=Locate(p);
+            auto& current=water[c][CellIndex(local)];
+            if (current>=level) return false;
+            current=static_cast<std::uint8_t>(level);
+            return true;
+        };
+        for (const auto& f : falls_) {
+            // A rocky spring starts on top of its ledge. A raised pool
+            // already owns that cell, and spills at its own surface level.
+            Cell lip=f.source;
+            if (block(lip)!=BlockType::Water && lip.y<ceiling_) {
+                ++lip.y;
+                if (block(lip)!=BlockType::Air) continue;
+                fill(lip,full);
+            }
+            const Cell first{f.impact.x,lip.y,f.impact.z};
+            if (block(first)!=BlockType::Air) continue;
+            pending.clear();
+            pending.push_back({first,full-step});
+            for (std::size_t i=0;i<pending.size();++i) {
+                auto [p,level]=pending[i];
+                if (!fill(p,level)) continue;
+                const Cell start=p;
+                // Fill the entire vertical run before turning. Falling water
+                // regains its full head and never fans out in mid-air.
+                auto target=block({p.x,p.y-1,p.z});
+                while (target==BlockType::Air) {
+                    if (!fill({p.x,p.y-1,p.z},full)) break;
+                    --p.y;
+                    level=full;
+                    target=block({p.x,p.y-1,p.z});
+                }
+                if (!target || target==BlockType::Air) continue;
+                const Cell below{p.x,p.y-1,p.z};
+                if (start.y>p.y) impacts_.push_back({start,below,*target});
+                if (target==BlockType::Water || level<=step) continue;
+                // Prefer an open drop. On a shelf spread across face neighbors,
+                // losing one eighth per step, until an edge or a wall is met.
+                Cell outlets[4];
+                int count=0;
+                bool spilling=false;
+                for (const auto& d : directions) {
+                    const Cell q{p.x+d[0],p.y,p.z+d[1]};
+                    if (block(q)!=BlockType::Air) continue;
+                    const auto under=block({q.x,q.y-1,q.z});
+                    if (!under) continue;
+                    const bool drop=under==BlockType::Air || under==BlockType::Water;
+                    if (drop && !spilling) { count=0; spilling=true; }
+                    if (drop==spilling) outlets[count++]=q;
+                }
+                for (int j=0;j<count;++j) pending.push_back({outlets[j],level-step});
+            }
+        }
+        return water;
     }
 
     void Weather::Emit(Particle p) {
@@ -441,12 +527,13 @@ namespace Voxels {
         const Vec wind = Vec{std::cos(angle),0,std::sin(angle)}*float(options_.windSpeed);
         if (mode!=Precipitation::Clear && options_.intensity) Precipitate(eye,wind,start);
         unsigned active = 0;
-        for (const auto& f : falls_) {
+        for (const auto& f : impacts_) {
             const auto impact = Offset(f.impact,origin_);
             if (Horizontal(impact-eye)>48*48 || ++active>MaxFalls) continue;
             if (ticks_%3==0) {
                 auto contact = impact+Vec{.64f*Random()-.32f,0,.64f*Random()-.32f};
-                contact.y = Surface(contact,*Below(contact))+.025f;
+                auto& col=*Below(contact);
+                contact.y = (col.top==f.impact.y ? Surface(contact,col) : impact.y+.5f)+.025f;
                 Splash(contact,f.target==BlockType::Water,f.Drop());
             }
         }
@@ -572,42 +659,6 @@ namespace Voxels {
 
     void Weather::BuildSprites(Vec eye,Vec translation) {
         sprites_.clear();
-        const float time = float(ticks_%36000)*Dt;
-        unsigned active = 0;
-        for (const auto& f : falls_) {
-            const auto start = Offset(f.source,origin_);
-            const auto impact = Offset(f.impact,origin_);
-            if (Horizontal(impact-eye)>48*48 || ++active>MaxFalls) continue;
-            const Vec outward{impact.x-start.x,0,impact.z-start.z};
-            const Vec across{outward.z,0,-outward.x};
-            const float length = start.y+1.f-Surface(impact,*Below(impact));
-            const int segments = std::min(int(MaxSegments),int(std::ceil(length*2)));
-            // A rounded lip joins a vertical sheet. Adjacent spans share the
-            // exact same edge. Sort short spans individually with water.
-            const auto point = [&](float d) {
-                const float t=Clamp(d/1.05f);
-                const float descent = std::max(.08f*d,d-.4f);
-                return start + Vec{0,.61f-descent,0} + outward*(.32f+.68f*(1-(1-t)*(1-t)));
-            };
-            const auto hash=world_.Sample(NoiseDomain::Springs,f.source.x,f.source.y,f.source.z);
-            const float seed=float(hash%97)/97;
-            for (int i=0;i<segments;++i) {
-                // Keep the first span above the ledge even on very tall falls.
-                const float a=i==0 ? 0.f : .45f+(length-.45f)*(i-1)/(segments-1);
-                const float b=.45f+(length-.45f)*i/(segments-1);
-                const auto p=point(a),q=point(b);
-                // Curve the sides back towards the rock. The integer part
-                // of variation selects the strip in the continuous texture.
-                const Vec edges[] = {-across*.47f-outward*.16f,-across*.25f,
-                                      across*.25f,across*.47f-outward*.16f};
-                for (int k=0;k<3;++k) {
-                    const auto left=edges[k], right=edges[k+1];
-                    sprites_.push_back({(p+q+left+right)*.5f+translation,
-                        {(right-left)*.5f,(a+b)*.5f,(q-p)*.5f,(b-a)*.5f,
-                         float(Kind::Stream),length,time,seed+k}});
-                }
-            }
-        }
         // Interpolate the last collision-tested step on high refresh displays.
         // Extrapolating the leading tip would let fast drops pass through roofs.
         const float lag = Dt - float(elapsed_);
@@ -622,7 +673,7 @@ namespace Voxels {
             const auto center = Falling(p.kind) ? p.p - p.velocity*lag : p.p;
             const float angle = p.phase*Tau + (p.kind==Kind::Snow
                 ? (p.age-lag)*(p.phase-.5f)*3.6f : p.age*(.8f+1.6f*p.phase));
-            sprites_.push_back({center+translation,{{},size,p.velocity,height,float(p.kind),
+            sprites_.push_back({center+translation,{size,p.velocity,height,float(p.kind),
                                 fade,angle,p.phase}});
         }
     }
@@ -634,8 +685,8 @@ namespace Voxels {
         // The small non-streaming preview is viewed from outside its bounds.
         eye.x=std::clamp(eye.x,0.f,float(width_-1));
         eye.z=std::clamp(eye.z,0.f,float(depth_-1));
-        if (falls_.size()>MaxFalls) {
-            std::partial_sort(falls_.begin(),falls_.begin()+MaxFalls,falls_.end(),
+        if (impacts_.size()>MaxFalls) {
+            std::partial_sort(impacts_.begin(),impacts_.begin()+MaxFalls,impacts_.end(),
                 [&](const Waterfall& a,const Waterfall& b) {
                     const auto da=Horizontal(Offset(a.impact,origin_)-eye);
                     const auto db=Horizontal(Offset(b.impact,origin_)-eye);
@@ -655,7 +706,7 @@ namespace Voxels {
 
     std::size_t Weather::PoolBytes() const {
         return (particles_.capacity()+births_.capacity())*sizeof(Particle)
-             + sprites_.capacity()*sizeof(WeatherSprite) + falls_.capacity()*sizeof(Waterfall)
+             + sprites_.capacity()*sizeof(WeatherSprite) + (falls_.capacity()+impacts_.capacity())*sizeof(Waterfall)
              + columns_.capacity()*sizeof(Column) + cover_.capacity()*sizeof(SnowCap)
              + pack_.local.size()*sizeof(decltype(pack_.local)::value_type);
     }

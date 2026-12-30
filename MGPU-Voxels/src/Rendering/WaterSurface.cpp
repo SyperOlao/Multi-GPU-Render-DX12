@@ -21,21 +21,24 @@ namespace Voxels {
         std::uint8_t drops[n][n+1][n+1]{};
         for (int dx=-1; dx<=1; ++dx) for (int dz=-1; dz<=1; ++dz) {
             const ChunkCoord neighbor{c.x+dx,c.y,c.z+dz};
-            for (int dy=0;dy<=1;++dy) {
-                const auto it=world.Chunks().find({neighbor.x,c.y+dy,neighbor.z});
-                if (it!=world.Chunks().end()) blocks[dy][dx+1][dz+1]=&it->second.blocks;
-            }
-            const auto chunk = world.PartialWater().find(neighbor);
-            if (chunk==world.PartialWater().end()) continue;
-            for (const auto& [index,level] : chunk->second) {
-                const Cell p = GlobalCell(neighbor,index);
-                const int u=p.x-base.x, v=p.z-base.z;
-                if (u < -1 || u>n || v < -1 || v>n) continue;
-                missing[p.y-base.y][u+1][v+1]=std::uint8_t(VoxelWorld::FullWater-level);
-                for (int x=p.x-base.x; x<=p.x-base.x+1; ++x)
-                    for (int z=p.z-base.z; z<=p.z-base.z+1; ++z)
-                        if (x>=0 && x<=n && z>=0 && z<=n) drops[p.y-base.y][x][z] = 255;
-            }
+            for (int dy=0;dy<=1;++dy)
+                blocks[dy][dx+1][dz+1]=world.WaterBlocks({neighbor.x,c.y+dy,neighbor.z});
+            const auto unpack = [&](const VoxelWorld::WaterLevels& layers) {
+                const auto chunk = layers.find(neighbor);
+                if (chunk==layers.end()) return;
+                for (const auto& [index,level] : chunk->second) {
+                    if (level==VoxelWorld::FullWater) continue;
+                    const Cell p = GlobalCell(neighbor,index);
+                    const int u=p.x-base.x, v=p.z-base.z;
+                    if (u < -1 || u>n || v < -1 || v>n) continue;
+                    missing[p.y-base.y][u+1][v+1]=std::uint8_t(VoxelWorld::FullWater-level);
+                    for (int x=p.x-base.x; x<=p.x-base.x+1; ++x)
+                        for (int z=p.z-base.z; z<=p.z-base.z+1; ++z)
+                            if (x>=0 && x<=n && z>=0 && z<=n) drops[p.y-base.y][x][z] = 255;
+                }
+            };
+            unpack(world.Waterfalls());
+            unpack(world.PartialWater());
         }
         const auto drop = [&](int x,int y,int z) -> unsigned {
             auto& cache = drops[y][x][z];

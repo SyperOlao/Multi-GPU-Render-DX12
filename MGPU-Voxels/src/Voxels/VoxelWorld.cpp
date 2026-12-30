@@ -52,6 +52,8 @@ namespace Voxels {
             const auto c = it->first;
             if (!Bounds().Contains(c)) {
                 levels_.erase(c);
+                falls_.erase(c);
+                wetBlocks_.erase(c);
                 // Rebuilding a whole receding strip just to expose the back
                 // wall wastes uploads and opens a seam during its fade-out.
                 if (side(c) && !it->second.loading)
@@ -97,6 +99,7 @@ namespace Voxels {
         auto& current = state.blocks;
         levels_.erase(c);
         if (current == blocks) return;
+        wetBlocks_.erase(c);
         current = std::move(blocks);
         MarkDirty(c);
         MarkNeighbors(c);
@@ -116,6 +119,8 @@ namespace Voxels {
     void VoxelWorld::BeginWorld() {
         borders_.clear();
         levels_.clear();
+        falls_.clear();
+        wetBlocks_.clear();
         blockedPrefix_ = 0;
         ++worldId_;
         for (auto& [c,state] : chunks_) {
@@ -151,10 +156,58 @@ namespace Voxels {
         return it == chunks_.end() ? nullptr : &it->second.blocks;
     }
 
-    BlockType VoxelWorld::GetBlock(const Cell global) const {
+    BlockType VoxelWorld::BaseBlock(const Cell global) const {
         const auto [c, p] = Locate(global);
         const auto *chunk = Find(c);
         return chunk ? chunk->GetBlock(p.x, p.y, p.z) : BlockType::Air;
+    }
+
+    int VoxelWorld::FallLevel(Cell global) const {
+        if (falls_.empty()) return 0;
+        const auto [c,p]=Locate(global);
+        const auto chunk=falls_.find(c);
+        if (chunk==falls_.end()) return 0;
+        const auto level=chunk->second.find(CellIndex(p));
+        return level==chunk->second.end() ? 0 : level->second;
+    }
+
+    BlockType VoxelWorld::GetBlock(Cell global) const {
+        const auto type=BaseBlock(global);
+        return type==BlockType::Air && FallLevel(global) ? BlockType::Water : type;
+    }
+
+    void VoxelWorld::SetWaterfalls(WaterLevels next, std::vector<Cell>* changed) {
+        // Only republish chunks where occupancy or a shared corner actually changed.
+        if (falls_==next) return;
+        const auto diff=[&](const WaterLevels& a,const WaterLevels& b,bool checkLevel) {
+            for (const auto& [c,cells] : a) {
+                const auto other=b.find(c);
+                for (const auto& [index,level] : cells) {
+                    if (other!=b.end()) {
+                        const auto it=other->second.find(index);
+                        if (it!=other->second.end() && (!checkLevel || it->second==level)) continue;
+                    }
+                    wetBlocks_.erase(c);
+                    if (changed) changed->push_back(GlobalCell(c,index));
+                }
+            }
+        };
+        diff(falls_,next,false);
+        diff(next,falls_,true);
+        falls_=std::move(next);
+    }
+
+    const VoxelChunk* VoxelWorld::WaterBlocks(ChunkCoord c) const {
+        const auto* base=Find(c);
+        const auto it=falls_.find(c);
+        if (!base || it==falls_.end()) return base;
+        auto [wet,inserted]=wetBlocks_.try_emplace(c,*base);
+        if (inserted) for (const auto& [index,level] : it->second) {
+            const auto p=GlobalCell({},index);
+            if (base->GetBlock(p.x,p.y,p.z)==BlockType::Air)
+                wet->second.SetBlock(p.x,p.y,p.z,BlockType::Water);
+        }
+        return &wet->second;
     }
 
     void VoxelWorld::MarkDirty(const ChunkCoord c, bool lodOnly) {
@@ -173,7 +226,9 @@ namespace Voxels {
     }
 
     int VoxelWorld::WaterLevel(Cell global) const {
-        if (GetBlock(global) != BlockType::Water) return 0;
+        const auto type=BaseBlock(global);
+        if (type==BlockType::Air) return FallLevel(global);
+        if (type!=BlockType::Water) return 0;
         const auto [c, p] = Locate(global);
         const auto chunk = levels_.find(c);
         if (chunk == levels_.end()) return FullWater;
@@ -195,7 +250,7 @@ namespace Voxels {
     }
 
     double VoxelWorld::WaterHeight(Cell p, double u, double v) const {
-        if (levels_.empty()) return 1.;
+        if (levels_.empty() && falls_.empty()) return 1.;
         // Same two triangles and shared diagonal as ExpandQuad.
         const double a = WaterDrop(p), b = WaterDrop({p.x+1,p.y,p.z+1});
         const double side = u>v ? WaterDrop({p.x+1,p.y,p.z}) : WaterDrop({p.x,p.y,p.z+1});
@@ -227,7 +282,10 @@ namespace Voxels {
         } else if (!blocks.SetBlock(p.x, p.y, p.z, type)) return false;
 
         // An immutable GPU snapshot cannot represent subsequent local writes.
-        if (type != previous) it->second.generated.reset();
+        if (type != previous) {
+            it->second.generated.reset();
+            wetBlocks_.erase(c);
+        }
         if (type == BlockType::Water && level < FullWater) {
             levels_[c][CellIndex(p)] = static_cast<std::uint8_t>(level);
         } else if (previous == BlockType::Water) {
@@ -279,25 +337,26 @@ namespace Voxels {
         lod.detailed=mask;
     }
 
-    ChunkNeighbors VoxelWorld::MeshNeighbors(ChunkCoord c, VoxelChunk& scratch) const {
-        const auto n=Neighbors(c);
+    ChunkNeighbors VoxelWorld::MeshNeighbors(ChunkCoord c, VoxelChunk& scratch, bool includeFalls) const {
+        const auto n=Neighbors(c,includeFalls);
         const auto& lod=chunks_.at(c).lod;
         if (!lod.level || ChunkLod::Invariant(n.center)) return n;
         scratch=lod.Reduce(n.center);
         return {scratch,n.minusX,n.plusX,n.minusY,n.plusY,n.minusZ,n.plusZ};
     }
 
-    ChunkNeighbors VoxelWorld::Neighbors(const ChunkCoord c) const {
-        ChunkNeighbors result{chunks_.at(c).blocks};
+    ChunkNeighbors VoxelWorld::Neighbors(const ChunkCoord c, bool includeFalls) const {
+        const auto blocks = [&](ChunkCoord q) { return includeFalls ? WaterBlocks(q) : Find(q); };
+        ChunkNeighbors result{includeFalls ? *WaterBlocks(c) : chunks_.at(c).blocks};
         const auto side = [&](ChunkCoord q) -> const VoxelChunk* {
-            if (const auto* inside=Find(q)) return inside;
+            if (const auto* inside=blocks(q)) return inside;
             const auto it=borders_.find(q);
             return it==borders_.end() ? nullptr : &it->second;
         };
         result.minusX = side({c.x - 1, c.y, c.z});
         result.plusX = side({c.x + 1, c.y, c.z});
-        result.minusY = Find({c.x, c.y - 1, c.z});
-        result.plusY = Find({c.x, c.y + 1, c.z});
+        result.minusY = blocks({c.x, c.y - 1, c.z});
+        result.plusY = blocks({c.x, c.y + 1, c.z});
         result.minusZ = side({c.x, c.y, c.z - 1});
         result.plusZ = side({c.x, c.y, c.z + 1});
         return result;

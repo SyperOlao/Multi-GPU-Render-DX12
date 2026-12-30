@@ -1647,12 +1647,22 @@ namespace {
         fall.Publish(world,stream);
         run(fall,3,eye);
         Check(fall.Falls().size()==1 && fall.Falls()[0].Drop()==16 &&
-              fall.Falls()[0].impact.x==16 && count(fall,Kind::Stream)>16 &&
+              fall.Falls()[0].impact.x==16 && world.WaterLevel({16,23,8})==28 &&
               count(fall,Kind::Foam)==1 && count(fall,Kind::Ring)==1, "Missing waterfall or foam");
         const auto tall = count(fall,Kind::Spray);
+        for (int y=8;y<23;++y)
+            Check(world.WaterLevel({16,y,8})==VoxelWorld::FullWater && !world.WaterLevel({17,y,8}),
+                  "Waterfall skipped a cell or spread in mid-air");
+        const auto picked=Raycast(world,{18,15,8},{-1,0,0});
+        Check(picked && picked->block==Cell{16,15,8},"Waterfall missing from voxel picking");
+        VoxelChunk scratch;
+        const auto wet=world.MeshNeighbors({1,1,0},scratch,true);
+        Check(wet.GetBlock(0,-1,8)==Type::Water && wet.GetBlock(-1,7,8)==Type::Water &&
+              !ShapeWater(world,{1,1,0},VoxelMesher::BuildWater(wet)).empty(),
+              "Waterfall missing at chunk seam");
         const auto beforeHitch=fall.Ticks();
         fall.Update(.402,eye,{});
-        Check(fall.Ticks()-beforeHitch==2 && count(fall,Kind::Stream)>16 && count(fall,Kind::Spray)>0,
+        Check(fall.Ticks()-beforeHitch==2 && world.WaterLevel({16,8,8}) && count(fall,Kind::Spray)>0,
               "Weather hitch caused runaway catch-up or lost the waterfall");
         fall.Update(0,eye,{});
         Check(fall.Ticks()==beforeHitch+2,"Weather carried a hitch into later frames");
@@ -1678,19 +1688,83 @@ namespace {
         world.SetBlock(landing,Type::Air);
         fall.Publish(world,stream,{spring,landing});
         Check(fall.Falls().size()==1 && fall.Falls().front().impact.y==7,"Stale falling water column");
-        // A log interrupts the fall without adding a second rocky ledge.
+        // A log forces the water sideways. The neighboring cells must fill
+        // before the cascade resumes, including below the chunk seam.
         world.SetBlock({16,19,8},Type::Wood);
-        fall.Publish(world,stream,{{16,19,8}});
+        std::vector<Cell> changed;
+        fall.Publish(world,stream,{{16,19,8}},false,&changed);
         run(fall,60,eye);
         Check(fall.Falls().size()==1 && fall.Falls()[0].Drop()==4 &&
-              !count(fall,Kind::Foam) && count(fall,Kind::Spray)>0, "Stale splash after edit");
+              count(fall,Kind::Foam)>0 && count(fall,Kind::Spray)>0, "Missing splash below bend");
+        Check(world.GetBlock({16,19,8})==Type::Wood && !world.WaterLevel({16,18,8}) &&
+              world.WaterLevel({16,20,8})==32 && world.WaterLevel({17,20,8})==28 &&
+              world.WaterLevel({17,19,8})==32 && world.WaterLevel({17,8,8})==32 &&
+              std::find(changed.begin(),changed.end(),Cell{17,8,8})!=changed.end(),
+              "Bend cut through the log or stopped above the pool");
+        const auto bent=world.Waterfalls();
         fall.Reset();
         fall.Publish(world,stream);
+        Check(world.Waterfalls()==bent,"Incremental and rebuilt bends differ");
+        // A closed rim must stop the flow and all lower splashes.
+        const std::vector<Cell> rim{{15,20,8},{17,20,8},{16,20,7},{16,20,9}};
+        for (auto p : rim) world.SetBlock(p,Type::Wood);
+        fall.Publish(world,stream,rim);
         run(fall,3,eye);
-        for (const auto& s : fall.Sprites()) Check(s.center.y>=19.5f,"Splash born below new landing");
-        Check(count(fall,Kind::Spray)<tall,"Shorter fall did not reduce splash");
+        for (const auto& s : fall.Sprites()) Check(s.center.y>=19.5f,"Splash below closed rim");
+        Check(count(fall,Kind::Spray)>0 && count(fall,Kind::Spray)<tall &&
+              !count(fall,Kind::Foam) && !world.WaterLevel({17,19,8}),
+              "Shorter enclosed fall retained a downstream cascade");
+        for (auto p : rim) world.SetBlock(p,Type::Air);
+        fall.Publish(world,stream,rim);
+        Check(world.Waterfalls()==bent,"Opening a rim did not restart the cascade");
+        world.SetBlock({16,19,8},Type::Air);
+        fall.Publish(world,stream,{{16,19,8}});
+        Check(!world.WaterLevel({17,19,8}) && world.WaterLevel({16,19,8})==32,
+              "Water remained suspended after removing the ledge");
         fall.Configure({});
-        Check(fall.Sprites().empty() && fall.Falls().empty() && !fall.ParticleCount(), "Stale waterfall");
+        fall.Publish(world,stream);
+        Check(fall.Sprites().empty() && fall.Falls().empty() && !fall.ParticleCount() &&
+              world.Waterfalls().empty() && world.GetBlock(spring)==Type::Water &&
+              world.GetBlock({16,7,8})==Type::Water,"Disabling springs damaged the pool or left water");
+
+        // A straight trough followed by a 90 degree turn, then a second drop.
+        {
+            VoxelWorld channel{{0,0,0},{1,1,0}};
+            Weather cascade;
+            cascade.Configure(springs);
+            channel.SetBlock(spring,Type::Water);
+            for (auto p : {Cell{14,23,8},Cell{15,23,7},Cell{15,23,9},Cell{15,15,8}})
+                channel.SetBlock(p,Type::Wood);
+            for (int x=16;x<=25;++x) {
+                channel.SetBlock({x,14,8},Type::Wood);
+                for (int z : {7,9}) channel.SetBlock({x,15,z},Type::Wood);
+            }
+            channel.SetBlock({19,7,9},Type::Water);
+            cascade.Publish(channel,stream);
+            for (int i=0;i<=8;++i)
+                Check(channel.WaterLevel({16+i,15,8})==VoxelWorld::FullWater*(8-i)/8,
+                      "Incorrect horizontal reach or depth on shelf");
+            Check(channel.WaterDrop({17,15,8})==0 && channel.WaterDrop({18,15,8})==24,
+                  "Gap at the foot of the falling column");
+            const auto shelf=ShapeWater(channel,{1,0,0},VoxelMesher::BuildWater(channel.Neighbors({1,0,0},true)));
+            Check(std::any_of(shelf.begin(),shelf.end(),[](WaterFace face) {
+                return ((face.word>>20)&7)==3 && (face.word&0xfff)==0xf81 && face.drops==0x18180000;
+            }),"Rendered bend does not meet the vertical column");
+            channel.SetBlock({19,15,9},Type::Air);
+            cascade.Publish(channel,stream,{{19,15,9}});
+            Check(!channel.WaterLevel({20,15,8}) && channel.WaterLevel({19,15,9})==16 &&
+                  channel.WaterLevel({19,14,9})==32 && channel.WaterLevel({19,8,9})==32 &&
+                  !channel.WaterLevel({18,14,9}),"Water cut a corner or missed the lower pool");
+            const Cell plug{19,12,9};
+            Check(stream.Edit(channel,plug,Type::Wood),"Cannot block a derived water cell");
+            cascade.Publish(channel,stream,{plug});
+            Check(channel.GetBlock(plug)==Type::Wood && !channel.WaterLevel({19,11,9}) &&
+                  stream.Edit(channel,plug,Type::Air) && stream.Edits().empty(),
+                  "Waterfall persisted as a terrain edit");
+            cascade.Publish(channel,stream,{plug});
+            Check(channel.WaterLevel(plug)==32 && channel.WaterLevel({19,11,9})==32,
+                  "Cascade did not refill after removing the dam");
+        }
 
         stream.Reload(world);
         const auto visit = [&](ChunkCoord c) {

@@ -156,11 +156,8 @@ void VoxelRenderer::PrepareObjects(FrameResource& frame, const RenderScene& scen
         UINT visible=0;
         for (const auto& item : *scene.weather) {
             const auto& fx=item.data;
-            // Streaks extend backwards from the tip. Stream width stores
-            // texture distance, so use the strip's actual half-edge vectors.
-            const float radius = fx.kind==float(Voxels::EffectKind::Stream)
-                ? fx.across.Length()+fx.along.Length()
-                : fx.width + (fx.kind==float(Voxels::EffectKind::Rain) ? 2*fx.height : fx.height);
+            // Rain streaks extend backwards from the tip.
+            const float radius = fx.width + (fx.kind==float(Voxels::EffectKind::Rain) ? 2*fx.height : fx.height);
             if (outside(item.center,radius)) continue;
             const float depth = Vector3::Transform(item.center,scene.camera->view).z;
             water.push_back({{item.center,0x80000000u | visible},depth});

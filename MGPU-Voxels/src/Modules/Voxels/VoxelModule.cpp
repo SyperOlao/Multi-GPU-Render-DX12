@@ -167,7 +167,7 @@ namespace Common {
             // an older CPU or GPU mesh can therefore be empty or out of date.
             Voxels::VoxelChunk scratch;
             desc.shapedWater=std::make_shared<std::vector<Voxels::WaterFace>>(
-                Voxels::ShapeWater(world_,c,Voxels::VoxelMesher::BuildWater(world_.MeshNeighbors(c,scratch))));
+                Voxels::ShapeWater(world_,c,Voxels::VoxelMesher::BuildWater(world_.MeshNeighbors(c,scratch,true))));
         } else if (ranges && !ranges->water.empty() && !world_.PartialWater().empty()) {
             desc.shapedWater=std::make_shared<std::vector<Voxels::WaterFace>>(
                 Voxels::ShapeWater(world_,c,ranges->water));
@@ -196,6 +196,11 @@ namespace Common {
         const bool progressive=streaming_ && !terrain_.Config().stage6;
         const bool settled=!terrain_.ActivePending() && !world_.DirtyCount() && scheduler_.Idle() && assets.Idle();
         std::set<Voxels::ChunkCoord> refresh;
+        if (pattern_==ChunkPattern::Terrain && !terrain_.ActivePending() && (weatherRefresh_ || !changes_.empty())) {
+            if (weatherRefresh_) weather_.Publish(world_,terrain_,{},streaming_,&changes_);
+            else weather_.Publish(world_,terrain_,changes_,streaming_,&changes_);
+            weatherRefresh_=false;
+        }
         // A drop can also change the shared top corners in a diagonal chunk
         // and the top of a column one layer below.
         // Many nearby cells can share a single chunk. Deduplicate before
@@ -252,11 +257,6 @@ namespace Common {
         for (const auto c : refresh) PublishChunk(scene,assets,c,renderData_.at(c));
         publishing_=!settled || !staged_.empty();
 
-        if (pattern_==ChunkPattern::Terrain && !terrain_.ActivePending() && (weatherRefresh_ || !changes_.empty())) {
-            if (weatherRefresh_) weather_.Publish(world_,terrain_,{},streaming_);
-            else weather_.Publish(world_,terrain_,changes_,streaming_);
-            weatherRefresh_=false;
-        }
         changes_.clear();
         const float step=std::clamp(dt,0.f,.05f)/.22f;
         for (auto it=fading_.begin();it!=fading_.end();) {

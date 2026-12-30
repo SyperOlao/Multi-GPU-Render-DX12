@@ -48,7 +48,7 @@ namespace Voxels {
 
     void TerrainStream::WakeWater(const VoxelWorld& world, Cell p) {
         const auto wake = [&](Cell q) {
-            if (world.GetBlock(q)==BlockType::Water && queuedWater_.insert(q).second)
+            if (world.BaseBlock(q)==BlockType::Water && queuedWater_.insert(q).second)
                 activeWater_.push_back(q);
         };
         wake(p);

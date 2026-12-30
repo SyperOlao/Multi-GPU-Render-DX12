@@ -1,6 +1,6 @@
 // See Voxels::EffectData. WaterQuad.word bit 31 selects the second stream.
 struct EffectData {
-    float3 across; float width;
+    float width;
     float3 along; float height;
     float kind, alpha, phase, variation;
 };
@@ -33,13 +33,10 @@ WaterVertex EffectVertex(WaterQuad surface, uint vertex)
     } else if (kind==3 || kind==4) {
         u = float3(fx.width,0,0);
         v = float3(0,0,fx.height);
-    } else if (kind==5) {
-        u = fx.across;
-        v = fx.along;
     } else {
         float s,c;
         sincos(fx.phase,s,c);
-        if (kind==6) {
+        if (kind==5) {
             // A melting crystal rests on the surface.
             right = float3(1,0,0);
             up = float3(0,0,1);
@@ -52,12 +49,7 @@ WaterVertex EffectVertex(WaterQuad surface, uint vertex)
     WaterVertex o = (WaterVertex)0;
     o.world = surface.origin + uv.x*u + uv.y*v;
     o.position = mul(float4(o.world,1),worldBuffer.ViewProj);
-    o.uv = float3(uv,fx.width+uv.y*fx.height);
-    if (kind==5) {
-        float strip = floor(fx.variation);
-        o.uv.x = strip==1 ? uv.x*.5 : (strip-1)*.75 + uv.x*.25;
-        fx.variation = frac(fx.variation);
-    }
+    o.uv = float3(uv,0);
     float fade = (kind==0 || kind==1) ? smoothstep(.5,2.0,length(toEye)) : 1;
     o.effect = float4(fx.kind+1,fx.alpha*fade,fx.phase,fx.variation);
     return o;
@@ -102,7 +94,7 @@ float4 EffectColor(WaterVertex p)
         float trail = smoothstep(0,.78,y)*(1-smoothstep(.94,1,y));
         float3 tint = lerp(float3(.41,.66,.9),ice,head);
         color = float4(tint,opacity*core*trail*(.48+.18*seed+.24*head));
-    } else if (kind==1 || kind==6) {
+    } else if (kind==1 || kind==5) {
         float3 frost = lerp(float3(.76,.89,1),1,.25+.75*seed);
         color = float4(frost,opacity*Crystal(q,seed));
     } else if (kind==2) {
@@ -116,19 +108,6 @@ float4 EffectColor(WaterVertex p)
         float cells = sin(17*q.x+t)*sin(23*q.y-t)+.55*sin(31*q.x-16*q.y+t);
         float edge = smoothstep(.32,.98,r+cells*.11);
         color = float4(.78,.97,1,.46*opacity*(1-edge)*smoothstep(-.8,.65,cells));
-    } else {
-        // For streams effect.y is total length and uv.z is distance from the lip.
-        float travel = p.uv.z - t*4.5;
-        float x = q.x+seed*3+.025*sin(travel*4+q.x*5);
-        float2 coord = float2(x*.85,travel*.28);
-        float3 texel = blockTextures.SampleLevel(gsamLinearWrap,float3(coord,WATER_TILE),0).rgb;
-        float flow = .4*sin(11*x+travel*2.3)+.29*sin(26*x-travel*3.1)
-                   + .2*sin(39*x+travel*5)+.11*sin(74*x-travel*8);
-        float spray = 1-smoothstep(0,.95,min(p.uv.z,opacity-p.uv.z)+flow*.42);
-        float white = saturate(.19+.28*flow+.46*smoothstep(.33,.9,flow)+.64*spray);
-        float3 tint = float3(.035,.36,.53)+texel*.42;
-        float edge = 1-smoothstep(.83,1,abs(q.x)+flow*.13);
-        color = float4(lerp(tint,ice,white),edge*(.67+.26*white));
     }
     return color;
 }
