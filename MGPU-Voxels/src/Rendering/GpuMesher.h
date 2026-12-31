@@ -62,7 +62,8 @@ namespace Voxels {
         static constexpr UINT HeaderOffset = MaxQuads * sizeof(UINT);
 
         std::size_t PoolSize() const { return meshes_.size(); }
-        void TrimPool();
+        // A zero reserve requests immediate reclamation under memory pressure.
+        void TrimPool(std::size_t reserve = 12);
         explicit GpuMesher(ID3D12Device* device);
         GpuBuild Record(ID3D12GraphicsCommandList* cmd, const GpuMeshInput& input,
                         bool merge, UINT capacity = MaxQuads, UINT64 frequency = 0);

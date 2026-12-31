@@ -98,6 +98,7 @@ namespace Common {
         void UpdateShadows(Scene& scene) const;
         void UpdateWindow(Scene& scene, VoxelAssets& assets);
         bool CanStage(VoxelAssets& assets, Voxels::StreamMemory cost);
+        std::size_t MeshReserve() const;
         void UpdateBudget(VoxelAssets& assets);
         std::size_t waterFaces_=0;
         bool pressure_=false;

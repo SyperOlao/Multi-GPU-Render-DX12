@@ -121,12 +121,13 @@ namespace Voxels {
         ThrowIfFailed(device->CreateCommandSignature(&draw, nullptr, IID_PPV_ARGS(&signature_)));
     }
 
-    void GpuMesher::TrimPool() {
-        // Frame and submission references protect buffers still being read.
-        // Leave one small batch reusable instead of retaining a peak-sized world.
-        unsigned spare=0;
+    void GpuMesher::TrimPool(std::size_t reserve) {
+        // The last frame and submission must both retire before reuse. Spread
+        // routine driver releases over several collections after a large shrink.
+        std::size_t spare=0, released=0;
         meshes_.erase(std::remove_if(meshes_.begin(),meshes_.end(),[&](const auto& item) {
-            return item.use_count()==1 && ++spare>12;
+            if (item.use_count()!=1 || ++spare<=reserve) return false;
+            return !reserve || ++released<=4;
         }),meshes_.end());
     }
 

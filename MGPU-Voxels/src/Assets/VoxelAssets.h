@@ -71,7 +71,7 @@ namespace Common {
         bool UploadsFull() const;
         static Voxels::StreamMemory MeshCost(const GeometryGenerator::MeshData& data);
         Voxels::StreamMemory MeshUsage() const;
-        void ReclaimMeshes();
+        void ReclaimMeshes(std::size_t reserve);
         void PublishCompletedUploads(const GCommandQueue& queue);
 
     private:

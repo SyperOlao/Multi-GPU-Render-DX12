@@ -126,6 +126,34 @@ namespace {
 
         ID3D12CommandQueue* Queue() const { return queue.Get(); }
 
+        void TestMeshPool() {
+            VoxelChunk block;
+            block.SetBlock(1,1,1,BlockType::Stone);
+            const GpuMeshInput input(ChunkNeighbors{block});
+            std::vector<GpuBuild> jobs;
+            const auto batch=[&](int count) {
+                ThrowIfFailed(allocator->Reset());
+                ThrowIfFailed(cmd->Reset(allocator.Get(),nullptr));
+                for (int i=0;i<count;++i) jobs.push_back(mesher->Record(cmd.Get(),input,true));
+                Check(mesher->PoolSize()==16,"Free mesh buffers were not reused");
+                mesher->TrimPool(0);
+                Check(mesher->PoolSize()==16,"Reclaimed a live mesh");
+                Submit();
+            };
+            batch(16);
+            const auto retained=jobs.front().mesh;
+            jobs.clear();
+            mesher->TrimPool(16);
+            Check(mesher->PoolSize()==16,"Lost the reserve for the next strip");
+            batch(15);
+            for (const auto& job : jobs) Check(job.mesh!=retained,"Reused a live draw buffer");
+            jobs.clear();
+            mesher->TrimPool(2);
+            Check(mesher->PoolSize()==12,"Routine reclaim did not respect the release budget");
+            mesher->TrimPool(0);
+            Check(mesher->PoolSize()==1,"Pressure must release only unreferenced buffers");
+        }
+
         Mesh Run(const ChunkNeighbors& chunk, bool merge, UINT expected, UINT capacity = GpuMesher::MaxQuads,
                  std::shared_ptr<const GpuBlocks> generated = {}, ChunkLod lod = {}) {
             ThrowIfFailed(allocator->Reset());
@@ -624,6 +652,7 @@ namespace {
 int main(int argc, char** argv) {
     try {
         Capture gpu(argc == 2 && std::string_view(argv[1]) == "--hardware");
+        gpu.TestMeshPool();
         TestGeneration(gpu);
         Test(gpu);
         std::cout << "GPU meshing and ExecuteIndirect OK\n";

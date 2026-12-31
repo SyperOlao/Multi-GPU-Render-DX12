@@ -40,20 +40,33 @@ namespace Common {
         return terrain_.Plan().reserve+assets.MeshUsage()+Voxels::StreamMemory{waterFaces_*224,0};
     }
 
+    std::size_t VoxelModule::MeshReserve() const {
+        // Reuse the outgoing strip and its remeshed seam on the next crossing.
+        // No preallocation. MeshUsage counts these pages towards the VRAM limit.
+        constexpr std::size_t batch=GpuBuildsPerFrame*PEPEngine::Utils::globalCountFrameResources;
+        if (!streaming_ || !gpuMeshing_ || terrain_.Config().stage6) return batch;
+        const auto bounds=world_.Bounds();
+        const std::size_t side=std::max(bounds.last.x-bounds.first.x,bounds.last.z-bounds.first.z)+1;
+        const std::size_t layers=bounds.last.y-bounds.first.y+1;
+        return std::min<std::size_t>(128,batch+2*side*layers);
+    }
+
     bool VoxelModule::CanStage(VoxelAssets& assets, Voxels::StreamMemory cost) {
         if (!streaming_ || terrain_.Config().stage6) return true;
         const auto fits=[&] { return (Usage(assets)+cost).Fits(terrain_.Budget().limit); };
         if (fits()) return true;
-        assets.ReclaimMeshes();
+        assets.ReclaimMeshes(0);
         if (fits()) return true;
         pressure_=true;
         return false;
     }
 
     void VoxelModule::UpdateBudget(VoxelAssets& assets) {
-        if (++reclaimTick_%16==0) assets.ReclaimMeshes();
+        if (++reclaimTick_%16==0) assets.ReclaimMeshes(MeshReserve());
         if (!streaming_ || terrain_.Config().stage6) return;
         if (cooling_) { --cooling_; return; }
+        if (!pressure_ && Usage(assets).Fits(terrain_.Budget().limit)) return;
+        assets.ReclaimMeshes(0);
         if (!pressure_ && Usage(assets).Fits(terrain_.Budget().limit)) return;
         pressure_=false;
         auto budget=terrain_.Budget();
@@ -430,7 +443,7 @@ namespace Common {
             if (!syncNeeded_ && terrain_.Following(center)) return;
             const auto previous=world_.Bounds();
             const bool prefetch=terrain_.Plan().prefetch;
-            assets.ReclaimMeshes();
+            assets.ReclaimMeshes(syncNeeded_ ? 0 : MeshReserve());
             const auto frustum = CameraFrustum({camera->GetViewMatrix(), camera->GetProjectionMatrix()});
             terrain_.Follow(world_, center, [&](Voxels::ChunkCoord c) {
                 return ChunkVisible(frustum, Matrix::CreateTranslation(RelativePosition(Voxels::FirstCell(c), origin_)));
@@ -654,10 +667,17 @@ namespace Common {
             const auto next = world_.NextDirty();
             if (!next) break;
             const auto c = *next;
+            const auto& state=world_.Chunks().at(c);
+            // A nonempty job can expose an empty slot partway through this
+            // batch. Publish it just like the leading empty slots in Update.
+            if (streaming_ && state.blocks.Empty()) {
+                StageMesh(assets,c);
+                world_.MarkMeshQueued(c);
+                continue;
+            }
             const auto ticket = world_.Version(c);
             if (!CanStage(assets,{0,Voxels::StreamBudget::Page})) break;
             Voxels::VoxelChunk scratch;
-            const auto& state=world_.Chunks().at(c);
             const auto snapshot=state.generated ? world_.Neighbors(c) : world_.MeshNeighbors(c,scratch);
             const bool merge=mode_==MeshingMode::Greedy || state.lod.level;
             const auto lod=Voxels::ChunkLod::Invariant(state.blocks) ? Voxels::ChunkLod{} : state.lod;

@@ -351,7 +351,7 @@ namespace Voxels {
 
     void Weather::UpdateWaterfalls(VoxelWorld& world,std::vector<Cell>* changed) {
         VoxelWorld::WaterLevels patches;
-        const auto invalidate=[&](const VoxelWorld::WaterLevels& layers) {
+        const auto invalidate=[&](const auto& layers) {
             for (const auto& [c,cells] : layers) patches.try_emplace(c);
         };
         // A reset or a new snapshot can inherit water from the previous window.
@@ -391,12 +391,11 @@ namespace Voxels {
             for (const auto& hit : route.impacts)
                 if (landed.insert(hit.impact).second) impacts_.push_back(hit);
             for (const auto& [c,cells] : route.water) {
-                routeBytes_+=sizeof(VoxelWorld::WaterLevels::value_type)
-                           + cells.size()*sizeof(VoxelWorld::WaterLevels::mapped_type::value_type);
+                routeBytes_+=sizeof(decltype(route.water)::value_type)+cells.capacity()*sizeof(FallRoute::Entry);
                 const auto it=patches.find(c);
                 if (it==patches.end()) continue;
                 auto& out=it->second;
-                if (out.empty()) out=cells;
+                if (out.empty()) out.insert(cells.begin(),cells.end());
                 else for (const auto& [index,level] : cells) {
                     auto& value=out[index];
                     value=std::max(value,level);
@@ -427,9 +426,13 @@ namespace Voxels {
         };
         struct Flow { Cell p; int level; };
         std::vector<Flow> pending;
+        // A strip can introduce many cascades at once. Use direct indexing
+        // while tracing one spring, then cache just its occupied cells.
+        using Levels=std::array<std::uint8_t,VoxelChunk::Volume>;
+        std::map<ChunkCoord,Levels> layers;
         const auto fill=[&](Cell p,int level) {
             const auto [c,local]=Locate(p);
-            auto& current=route.water[c][CellIndex(local)];
+            auto& current=layers[c][CellIndex(local)];
             if (current>=level) return false;
             current=static_cast<std::uint8_t>(level);
             return true;
@@ -443,8 +446,7 @@ namespace Voxels {
             fill(lip,full);
         }
         const Cell first{f.impact.x,lip.y,f.impact.z};
-        if (block(first)!=BlockType::Air) return;
-        pending.push_back({first,full-step});
+        if (block(first)==BlockType::Air) pending.push_back({first,full-step});
         for (std::size_t i=0;i<pending.size();++i) {
             auto [p,level]=pending[i];
             if (!fill(p,level)) continue;
@@ -477,6 +479,11 @@ namespace Voxels {
                 if (drop==spilling) outlets[count++]=q;
             }
             for (int j=0;j<count;++j) pending.push_back({outlets[j],level-step});
+        }
+        for (const auto& [c,levels] : layers) {
+            auto& cells=route.water[c];
+            for (int i=0;i<VoxelChunk::Volume;++i)
+                if (levels[i]) cells.emplace_back(static_cast<std::uint16_t>(i),levels[i]);
         }
     }
 

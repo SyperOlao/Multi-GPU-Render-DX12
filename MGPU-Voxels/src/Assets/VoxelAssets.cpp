@@ -335,14 +335,14 @@ namespace Common {
         return used;
     }
 
-    void VoxelAssets::ReclaimMeshes() {
+    void VoxelAssets::ReclaimMeshes(std::size_t reserve) {
         models_.erase(std::remove_if(models_.begin(),models_.end(),[&](const Allocation& item) {
             if (!item.model.expired()) return false;
             modelBytes_.ram-=item.cost.ram;
             modelBytes_.vram-=item.cost.vram;
             return true;
         }),models_.end());
-        gpuMesher_.TrimPool();
+        gpuMesher_.TrimPool(reserve);
     }
 
     bool VoxelAssets::UploadsFull() const {

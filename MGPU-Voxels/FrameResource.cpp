@@ -19,6 +19,9 @@ namespace Common {
             columnBuffer = std::make_shared<ConstantUploadBuffer<ColumnMap>>(device, count, L"Terrain maps");
         if (objectBuffer && objectBuffer->GetElementCount() >= count)
             return;
-        objectBuffer = std::make_shared<ConstantUploadBuffer<ObjectConstants>>(device, count, L"Objects");
+        // A newly visible strip arrives in small batches. Leave room for the
+        // rest of it instead of reallocating each frame slot on every batch.
+        const UINT capacity=count==1 ? 1 : (count+63u)&~63u;
+        objectBuffer = std::make_shared<ConstantUploadBuffer<ObjectConstants>>(device, capacity, L"Objects");
     }
 }

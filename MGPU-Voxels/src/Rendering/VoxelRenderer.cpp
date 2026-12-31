@@ -276,6 +276,8 @@ void VoxelRenderer::DrawLayer(const Commands& cmd, FrameResource& frame, RenderL
                               bool grid) const {
     const bool shadow = mode == RenderMode::ShadowMapOpaque || mode == RenderMode::ShadowMapOpaqueDrop;
     const bool normals = mode == RenderMode::DrawNormalsOpaque || mode == RenderMode::DrawNormalsOpaqueDrop;
+    auto* list=cmd->GetGraphicsCommandList().Get();
+    bool indirectBound=false;
     for (const auto& item : frame.draws) {
         if (item.layer != layer)
             continue;
@@ -290,16 +292,24 @@ void VoxelRenderer::DrawLayer(const Commands& cmd, FrameResource& frame, RenderL
             ++frame.voxelDraws;
             if (!shadow && !normals) frame.mainQuads += item.count;
         }
-        auto& pipeline = item.indirect ? pipelines_.Indirect(mode, grid)
-                       : voxel ? pipelines_.VoxelSurface(mode,grid) : pipelines_.Get(mode);
-        cmd->SetPipelineState(pipeline);
-        cmd->SetRootConstantBufferView(StandardShaderSlot::ObjectData, *frame.objectBuffer, item.objectIndex);
+        if (item.indirect && indirectBound) {
+            // The first draw already tracked this frame's constant buffer.
+            // Later chunks in the same pass only change the element address.
+            list->SetGraphicsRootConstantBufferView(StandardShaderSlot::ObjectData,
+                                                   frame.objectBuffer->GetElementResourceAddress(item.objectIndex));
+        } else {
+            auto& pipeline = item.indirect ? pipelines_.Indirect(mode, grid)
+                           : voxel ? pipelines_.VoxelSurface(mode,grid) : pipelines_.Get(mode);
+            cmd->SetPipelineState(pipeline);
+            cmd->SetRootConstantBufferView(StandardShaderSlot::ObjectData, *frame.objectBuffer, item.objectIndex);
+            indirectBound=bool(item.indirect);
+            if (indirectBound) cmd->SetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        }
         if (voxel && !normals && !shadow && frame.showColumns)
             cmd->SetRootConstantBufferView(StandardShaderSlot::Count + 2, *frame.columnBuffer, item.objectIndex);
         if (item.indirect) {
-            cmd->SetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             const auto surface = layer == RenderLayer::AlphaCutout ? Voxels::Surface::Cutout : Voxels::Surface::Opaque;
-            item.indirect->Draw(cmd->GetGraphicsCommandList().Get(), StandardShaderSlot::Count + 1, surface, item.first);
+            item.indirect->Draw(list, StandardShaderSlot::Count + 1, surface, item.first);
         } else if (voxel) {
             const auto mesh = item.model->GetMesh(item.submesh);
             cmd->SetVBuffer(0,1,mesh->GetVertexView());

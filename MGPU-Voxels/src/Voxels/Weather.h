@@ -100,7 +100,8 @@ namespace Voxels {
             Cell impact{};
             // Includes blocked outlets and probes just outside the active window.
             std::vector<ChunkCoord> sampled;
-            VoxelWorld::WaterLevels water;
+            using Entry=std::pair<std::uint16_t,std::uint8_t>;
+            std::map<ChunkCoord,std::vector<Entry>> water;
             std::vector<Waterfall> impacts;
             bool dirty=true, active=false;
         };
